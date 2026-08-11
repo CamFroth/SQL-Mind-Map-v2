@@ -337,7 +337,8 @@ body {
     border: 1px solid #777777;
     background-color: #FCFCFC;
     color: #111111;
-    resize: none;
+    resize: vertical;
+    min-height: 250px;
     outline: none;
 }
 

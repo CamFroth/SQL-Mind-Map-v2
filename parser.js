@@ -679,6 +679,38 @@ const SQLMindMapParser = {
             }
         }
 
+        // Resolve tblPrefix to srcTable for accurate column lineage in visualizer
+        for (const tableName of Object.keys(result.tables)) {
+            const table = result.tables[tableName];
+            const localAliasMap = table.aliasMap || result.aliasMap;
+            
+            if (table.columns) {
+                table.columns.forEach(col => {
+                    if (col.tblPrefix) {
+                        col.srcTable = localAliasMap[col.tblPrefix.toLowerCase()] || col.tblPrefix.toLowerCase();
+                    }
+                    if (col.srcCols) {
+                        col.srcCols.forEach(sc => {
+                            if (sc.tblPrefix) {
+                                sc.srcTable = localAliasMap[sc.tblPrefix.toLowerCase()] || sc.tblPrefix.toLowerCase();
+                            }
+                        });
+                        col.srcTables = col.srcCols.map(sc => sc.srcTable).filter(Boolean);
+                    }
+                    if (col.unionSources) {
+                        col.unionSources.forEach(us => {
+                            if (us.tblPrefix) {
+                                us.srcTable = localAliasMap[us.tblPrefix.toLowerCase()] || us.tblPrefix.toLowerCase();
+                            }
+                        });
+                        if (!col.srcTables) col.srcTables = [];
+                        col.srcTables.push(...col.unionSources.map(us => us.srcTable).filter(Boolean));
+                        col.srcTables = [...new Set(col.srcTables)]; // Ensure uniqueness
+                    }
+                });
+            }
+        }
+
         return result;
     },
 

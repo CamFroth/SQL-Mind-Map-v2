@@ -3335,3 +3335,52 @@ document.addEventListener('DOMContentLoaded', () => {
     persistentNodePositions = {};
     runEngineSafe('svg');
 });
+
+
+    const btnExportPng = document.getElementById('btn-export-png');
+    const btnExportSvg = document.getElementById('btn-export-svg');
+
+    if (btnExportPng) {
+        btnExportPng.addEventListener('click', () => {
+            if (!cyInstance) {
+                alert('Please generate a mind map first!');
+                return;
+            }
+            try {
+                const png64 = cyInstance.png({ bg: '#F8FAFC', full: true, scale: 2 });
+                const a = document.createElement('a');
+                a.href = png64;
+                a.download = 'sql-mind-map.png';
+                a.click();
+            } catch (err) {
+                console.error('PNG Export failed:', err);
+                alert('Failed to export PNG.');
+            }
+        });
+    }
+
+    if (btnExportSvg) {
+        btnExportSvg.addEventListener('click', () => {
+            if (!cyInstance) {
+                alert('Please generate a mind map first!');
+                return;
+            }
+            try {
+                if (typeof cyInstance.svg !== 'function') {
+                    alert('SVG export is not supported. cytoscape-svg plugin might be missing.');
+                    return;
+                }
+                const svgStr = cyInstance.svg({ scale: 1, full: true, bg: '#F8FAFC' });
+                const blob = new Blob([svgStr], { type: 'image/svg+xml;charset=utf-8' });
+                const url = URL.createObjectURL(blob);
+                const a = document.createElement('a');
+                a.href = url;
+                a.download = 'sql-mind-map.svg';
+                a.click();
+                URL.revokeObjectURL(url);
+            } catch (err) {
+                console.error('SVG Export failed:', err);
+                alert('Failed to export SVG.');
+            }
+        });
+    }

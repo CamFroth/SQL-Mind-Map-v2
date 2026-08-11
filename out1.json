@@ -1,0 +1,456 @@
+{
+  "tables": {
+    "station_monthly_stats": {
+      "name": "station_monthly_stats",
+      "type": "cte",
+      "columns": [
+        {
+          "name": "station_id",
+          "type": "COL",
+          "tblPrefix": "o",
+          "srcCol": "station_id"
+        },
+        {
+          "name": "avg_max_temp",
+          "type": "EXPR",
+          "calcType": "CALC",
+          "srcCols": [
+            {
+              "tblPrefix": "o",
+              "srcCol": "temp_max_c"
+            }
+          ]
+        },
+        {
+          "name": "avg_min_temp",
+          "type": "EXPR",
+          "calcType": "CALC",
+          "srcCols": [
+            {
+              "tblPrefix": "o",
+              "srcCol": "temp_min_c"
+            }
+          ]
+        },
+        {
+          "name": "total_monthly_rain",
+          "type": "EXPR",
+          "calcType": "CALC",
+          "srcCols": [
+            {
+              "tblPrefix": "o",
+              "srcCol": "rainfall_mm"
+            }
+          ]
+        },
+        {
+          "name": "max_wind_gust",
+          "type": "EXPR",
+          "calcType": "CALC",
+          "srcCols": [
+            {
+              "tblPrefix": "o",
+              "srcCol": "wind_gust_kmh"
+            }
+          ]
+        }
+      ],
+      "sql": "\n    SELECT \n        o.station_id,\n        AVG(o.temp_max_c) AS avg_max_temp,\n        AVG(o.temp_min_c) AS avg_min_temp,\n        SUM(o.rainfall_mm) AS total_monthly_rain,\n        MAX(o.wind_gust_kmh) AS max_wind_gust\n    FROM daily_observations o\n    WHERE o.obs_date >= '2026-06-01'\n    GROUP BY o.station_id\n",
+      "aliasMap": {
+        "o": "daily_observations",
+        "daily_observations": "daily_observations"
+      }
+    },
+    "daily_observations": {
+      "name": "daily_observations",
+      "type": "table",
+      "columns": [],
+      "hasDDL": false,
+      "rawDDL": null
+    },
+    "severe_weather_events": {
+      "name": "severe_weather_events",
+      "type": "cte",
+      "columns": [
+        {
+          "name": "station_id",
+          "type": "COL",
+          "tblPrefix": "s",
+          "srcCol": "station_id"
+        },
+        {
+          "name": "station_name",
+          "type": "COL",
+          "tblPrefix": "s",
+          "srcCol": "station_name"
+        },
+        {
+          "name": "state_code",
+          "type": "COL",
+          "tblPrefix": "s",
+          "srcCol": "state_code"
+        },
+        {
+          "name": "total_monthly_rain",
+          "type": "COL",
+          "tblPrefix": "m",
+          "srcCol": "total_monthly_rain"
+        },
+        {
+          "name": "max_wind_gust",
+          "type": "COL",
+          "tblPrefix": "m",
+          "srcCol": "max_wind_gust"
+        }
+      ],
+      "sql": "\n    SELECT \n        s.station_id,\n        s.station_name,\n        s.state_code,\n        m.total_monthly_rain,\n        m.max_wind_gust\n    FROM station_monthly_stats m\n    INNER JOIN weather_stations s ON m.station_id = s.station_id\n    WHERE m.total_monthly_rain > 150.0 OR m.max_wind_gust > 90\n",
+      "aliasMap": {
+        "m": "station_monthly_stats",
+        "station_monthly_stats": "station_monthly_stats",
+        "s": "weather_stations",
+        "weather_stations": "weather_stations"
+      }
+    },
+    "weather_stations": {
+      "name": "weather_stations",
+      "type": "table",
+      "columns": [],
+      "hasDDL": false,
+      "rawDDL": null
+    },
+    "radar_severe_correlations": {
+      "name": "radar_severe_correlations",
+      "type": "cte",
+      "columns": [
+        {
+          "name": "station_id",
+          "type": "COL",
+          "tblPrefix": "e",
+          "srcCol": "station_id"
+        },
+        {
+          "name": "station_name",
+          "type": "COL",
+          "tblPrefix": "e",
+          "srcCol": "station_name"
+        },
+        {
+          "name": "reflectivity_dbz",
+          "type": "COL",
+          "tblPrefix": "r",
+          "srcCol": "reflectivity_dbz"
+        },
+        {
+          "name": "scan_timestamp",
+          "type": "COL",
+          "tblPrefix": "r",
+          "srcCol": "scan_timestamp"
+        }
+      ],
+      "sql": "\n    SELECT \n        e.station_id,\n        e.station_name,\n        r.reflectivity_dbz,\n        r.scan_timestamp\n    FROM severe_weather_events e\n    LEFT JOIN radar_telemetry r ON e.station_id = r.station_id\n    WHERE r.reflectivity_dbz > 45.0\n",
+      "aliasMap": {
+        "e": "severe_weather_events",
+        "severe_weather_events": "severe_weather_events",
+        "r": "radar_telemetry",
+        "radar_telemetry": "radar_telemetry"
+      }
+    },
+    "radar_telemetry": {
+      "name": "radar_telemetry",
+      "type": "table",
+      "columns": [],
+      "hasDDL": false,
+      "rawDDL": null
+    },
+    "main_query_output": {
+      "name": "Final Query Result",
+      "type": "output",
+      "columns": [
+        {
+          "name": "station_name",
+          "type": "COL",
+          "tblPrefix": "ws",
+          "srcCol": "station_name"
+        },
+        {
+          "name": "state_code",
+          "type": "COL",
+          "tblPrefix": "ws",
+          "srcCol": "state_code"
+        },
+        {
+          "name": "avg_max_temp",
+          "type": "COL",
+          "tblPrefix": "sms",
+          "srcCol": "avg_max_temp"
+        },
+        {
+          "name": "total_monthly_rain",
+          "type": "COL",
+          "tblPrefix": "sms",
+          "srcCol": "total_monthly_rain"
+        },
+        {
+          "name": "max_wind_gust",
+          "type": "COL",
+          "tblPrefix": "swe",
+          "srcCol": "max_wind_gust"
+        },
+        {
+          "name": "alert_reflectivity",
+          "type": "COL",
+          "tblPrefix": "rsc",
+          "srcCol": "reflectivity_dbz"
+        }
+      ],
+      "sql": "SELECT \n    ws.station_name,\n    ws.state_code,\n    sms.avg_max_temp,\n    sms.total_monthly_rain,\n    swe.max_wind_gust,\n    rsc.reflectivity_dbz AS alert_reflectivity\nFROM weather_stations ws\nINNER JOIN station_monthly_stats sms ON ws.station_id = sms.station_id\nLEFT JOIN severe_weather_events swe ON ws.station_id = swe.station_id\nLEFT JOIN radar_severe_correlations rsc ON ws.station_id = rsc.station_id\nORDER BY sms.total_monthly_rain DESC",
+      "aliasMap": {
+        "ws": "weather_stations",
+        "weather_stations": "weather_stations",
+        "sms": "station_monthly_stats",
+        "station_monthly_stats": "station_monthly_stats",
+        "swe": "severe_weather_events",
+        "severe_weather_events": "severe_weather_events",
+        "rsc": "radar_severe_correlations",
+        "radar_severe_correlations": "radar_severe_correlations"
+      }
+    }
+  },
+  "ctes": {
+    "station_monthly_stats": {
+      "name": "station_monthly_stats",
+      "sql": "\n    SELECT \n        o.station_id,\n        AVG(o.temp_max_c) AS avg_max_temp,\n        AVG(o.temp_min_c) AS avg_min_temp,\n        SUM(o.rainfall_mm) AS total_monthly_rain,\n        MAX(o.wind_gust_kmh) AS max_wind_gust\n    FROM daily_observations o\n    WHERE o.obs_date >= '2026-06-01'\n    GROUP BY o.station_id\n",
+      "columns": [
+        {
+          "name": "station_id",
+          "type": "COL",
+          "tblPrefix": "o",
+          "srcCol": "station_id"
+        },
+        {
+          "name": "avg_max_temp",
+          "type": "EXPR",
+          "calcType": "CALC",
+          "srcCols": [
+            {
+              "tblPrefix": "o",
+              "srcCol": "temp_max_c"
+            }
+          ]
+        },
+        {
+          "name": "avg_min_temp",
+          "type": "EXPR",
+          "calcType": "CALC",
+          "srcCols": [
+            {
+              "tblPrefix": "o",
+              "srcCol": "temp_min_c"
+            }
+          ]
+        },
+        {
+          "name": "total_monthly_rain",
+          "type": "EXPR",
+          "calcType": "CALC",
+          "srcCols": [
+            {
+              "tblPrefix": "o",
+              "srcCol": "rainfall_mm"
+            }
+          ]
+        },
+        {
+          "name": "max_wind_gust",
+          "type": "EXPR",
+          "calcType": "CALC",
+          "srcCols": [
+            {
+              "tblPrefix": "o",
+              "srcCol": "wind_gust_kmh"
+            }
+          ]
+        }
+      ],
+      "dependencies": [
+        "daily_observations"
+      ]
+    },
+    "severe_weather_events": {
+      "name": "severe_weather_events",
+      "sql": "\n    SELECT \n        s.station_id,\n        s.station_name,\n        s.state_code,\n        m.total_monthly_rain,\n        m.max_wind_gust\n    FROM station_monthly_stats m\n    INNER JOIN weather_stations s ON m.station_id = s.station_id\n    WHERE m.total_monthly_rain > 150.0 OR m.max_wind_gust > 90\n",
+      "columns": [
+        {
+          "name": "station_id",
+          "type": "COL",
+          "tblPrefix": "s",
+          "srcCol": "station_id"
+        },
+        {
+          "name": "station_name",
+          "type": "COL",
+          "tblPrefix": "s",
+          "srcCol": "station_name"
+        },
+        {
+          "name": "state_code",
+          "type": "COL",
+          "tblPrefix": "s",
+          "srcCol": "state_code"
+        },
+        {
+          "name": "total_monthly_rain",
+          "type": "COL",
+          "tblPrefix": "m",
+          "srcCol": "total_monthly_rain"
+        },
+        {
+          "name": "max_wind_gust",
+          "type": "COL",
+          "tblPrefix": "m",
+          "srcCol": "max_wind_gust"
+        }
+      ],
+      "dependencies": [
+        "station_monthly_stats",
+        "weather_stations"
+      ]
+    },
+    "radar_severe_correlations": {
+      "name": "radar_severe_correlations",
+      "sql": "\n    SELECT \n        e.station_id,\n        e.station_name,\n        r.reflectivity_dbz,\n        r.scan_timestamp\n    FROM severe_weather_events e\n    LEFT JOIN radar_telemetry r ON e.station_id = r.station_id\n    WHERE r.reflectivity_dbz > 45.0\n",
+      "columns": [
+        {
+          "name": "station_id",
+          "type": "COL",
+          "tblPrefix": "e",
+          "srcCol": "station_id"
+        },
+        {
+          "name": "station_name",
+          "type": "COL",
+          "tblPrefix": "e",
+          "srcCol": "station_name"
+        },
+        {
+          "name": "reflectivity_dbz",
+          "type": "COL",
+          "tblPrefix": "r",
+          "srcCol": "reflectivity_dbz"
+        },
+        {
+          "name": "scan_timestamp",
+          "type": "COL",
+          "tblPrefix": "r",
+          "srcCol": "scan_timestamp"
+        }
+      ],
+      "dependencies": [
+        "severe_weather_events",
+        "radar_telemetry"
+      ]
+    }
+  },
+  "joins": [
+    {
+      "source": "weather_stations",
+      "target": "severe_weather_events",
+      "joinType": "INNER JOIN",
+      "condition": "Parsed Cond",
+      "blockOwner": "severe_weather_events"
+    },
+    {
+      "source": "radar_telemetry",
+      "target": "radar_severe_correlations",
+      "joinType": "LEFT JOIN",
+      "condition": "Parsed Cond",
+      "blockOwner": "radar_severe_correlations"
+    },
+    {
+      "source": "station_monthly_stats",
+      "target": "main_query_output",
+      "joinType": "INNER JOIN",
+      "condition": "Parsed Cond",
+      "blockOwner": "main_query_output"
+    },
+    {
+      "source": "severe_weather_events",
+      "target": "main_query_output",
+      "joinType": "LEFT JOIN",
+      "condition": "Parsed Cond",
+      "blockOwner": "main_query_output"
+    },
+    {
+      "source": "radar_severe_correlations",
+      "target": "main_query_output",
+      "joinType": "LEFT JOIN",
+      "condition": "Parsed Cond",
+      "blockOwner": "main_query_output"
+    }
+  ],
+  "flows": [
+    {
+      "source": "daily_observations",
+      "target": "station_monthly_stats",
+      "flowType": "Data Flow"
+    },
+    {
+      "source": "station_monthly_stats",
+      "target": "severe_weather_events",
+      "flowType": "Data Flow"
+    },
+    {
+      "source": "weather_stations",
+      "target": "severe_weather_events",
+      "flowType": "Data Flow"
+    },
+    {
+      "source": "severe_weather_events",
+      "target": "radar_severe_correlations",
+      "flowType": "Data Flow"
+    },
+    {
+      "source": "radar_telemetry",
+      "target": "radar_severe_correlations",
+      "flowType": "Data Flow"
+    },
+    {
+      "source": "weather_stations",
+      "target": "main_query_output",
+      "flowType": "Data Flow"
+    },
+    {
+      "source": "station_monthly_stats",
+      "target": "main_query_output",
+      "flowType": "Data Flow"
+    },
+    {
+      "source": "severe_weather_events",
+      "target": "main_query_output",
+      "flowType": "Data Flow"
+    },
+    {
+      "source": "radar_severe_correlations",
+      "target": "main_query_output",
+      "flowType": "Data Flow"
+    }
+  ],
+  "aliasMap": {
+    "o": "daily_observations",
+    "daily_observations": "daily_observations",
+    "m": "station_monthly_stats",
+    "station_monthly_stats": "station_monthly_stats",
+    "s": "weather_stations",
+    "weather_stations": "weather_stations",
+    "e": "severe_weather_events",
+    "severe_weather_events": "severe_weather_events",
+    "r": "radar_telemetry",
+    "radar_telemetry": "radar_telemetry",
+    "ws": "weather_stations",
+    "sms": "station_monthly_stats",
+    "swe": "severe_weather_events",
+    "rsc": "radar_severe_correlations",
+    "radar_severe_correlations": "radar_severe_correlations"
+  },
+  "diagnosticLogs": []
+}
