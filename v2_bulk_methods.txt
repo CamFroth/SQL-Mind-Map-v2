@@ -1,0 +1,300 @@
+﻿
+const SQLMindMapParser = {
+    splitBulkScript(bulkText) {
+        const statements = [];
+        let currentStmt = '';
+        let inString = false;
+        let inComment = false;
+        let inBlockComment = false;
+
+        for (let i = 0; i < bulkText.length; i++) {
+            const char = bulkText[i];
+            const nextChar = bulkText[i + 1] || '';
+
+            if (inString) {
+                currentStmt += char;
+                if (char === "'") inString = false;
+                continue;
+            }
+            if (inComment) {
+                currentStmt += char;
+                if (char === '\n') inComment = false;
+                continue;
+            }
+            if (inBlockComment) {
+                currentStmt += char;
+                if (char === '*' && nextChar === '/') {
+                    currentStmt += '/';
+                    i++;
+                    inBlockComment = false;
+                }
+                continue;
+            }
+
+            if (char === "'") {
+                inString = true;
+                currentStmt += char;
+            } else if (char === '-' && nextChar === '-') {
+                inComment = true;
+                currentStmt += char;
+            } else if (char === '/' && nextChar === '*') {
+                inBlockComment = true;
+                currentStmt += char;
+            } else if (char === ';') {
+                if (currentStmt.trim()) statements.push(currentStmt.trim());
+                currentStmt = '';
+            } else {
+                currentStmt += char;
+                if (currentStmt.endsWith('\nGO\n') || currentStmt.endsWith('\nGO\r\n')) {
+                    const stmt = currentStmt.substring(0, currentStmt.lastIndexOf('GO')).trim();
+                    if (stmt) statements.push(stmt);
+                    currentStmt = '';
+                }
+            }
+        }
+        if (currentStmt.trim()) statements.push(currentStmt.trim());
+        return statements;
+    },
+
+    processBulkScript(statements) {
+        const globalRegistry = {
+            tables: {},
+            views: {},
+            procedures: {},
+            functions: {},
+            flows: [],
+            aliasMap: {}
+        };
+        
+        let ddlTextAcc = '';
+        const nonDDLStatements = [];
+
+        // Pass 1: Extract pure DDL (tables) and parse schemas, separate out logic (views/procs)
+        statements.forEach(stmt => {
+            if (/^\s*CREATE\s+TABLE/i.test(stmt)) {
+                ddlTextAcc += stmt + ';\n';
+            } else {
+                nonDDLStatements.push(stmt);
+            }
+        });
+
+        globalRegistry.tables = this.parseDDL(ddlTextAcc);
+
+        // Pass 2: Parse Views, Procedures, Data Flows
+        nonDDLStatements.forEach(stmt => {
+            if (/^\s*CREATE\s+VIEW/i.test(stmt)) {
+                const viewMatch = stmt.match(/CREATE\s+VIEW\s+(?:(?:[`"\[\]a-zA-Z0-9_]+)\.)?[`"\[\]]*([a-zA-Z0-9_]+)[`"\[\]]*\s+AS\s+([\s\S]+)/i);
+                if (viewMatch) {
+                    const viewName = viewMatch[1].toLowerCase();
+                    const viewQuery = viewMatch[2];
+                    
+                    // Treat view as a query
+                    const parsedView = this.parseSQL(viewQuery, globalRegistry.tables);
+
+                    globalRegistry.views[viewName] = {
+                        name: viewName,
+                        type: 'view',
+                        sql: viewQuery,
+                        dependencies: [],
+                        parsedData: parsedView
+                    };
+                    
+                    // Merge parsedView dependencies into globalRegistry
+                    Object.keys(parsedView.tables).forEach(t => {
+                        if (t !== 'main_query_output') {
+                            if (!globalRegistry.views[viewName].dependencies.includes(t)) {
+                                globalRegistry.views[viewName].dependencies.push(t);
+                            }
+                            globalRegistry.flows.push({ source: t, target: viewName, flowType: 'View Dependency' });
+                        }
+                    });
+                }
+            } else if (/^\s*CREATE\s+PROCEDURE/i.test(stmt) || /^\s*CREATE\s+PROC/i.test(stmt)) {
+                const procMatch = stmt.match(/CREATE\s+PROC(?:EDURE)?\s+(?:(?:[`"\[\]a-zA-Z0-9_]+)\.)?[`"\[\]]*([a-zA-Z0-9_]+)[`"\[\]]*([\s\S]+)/i);
+                if (procMatch) {
+                    const procName = procMatch[1].toLowerCase();
+                    const body = procMatch[2];
+                    
+                    // Try to parse the proc body as a giant query to map its internal flow
+                    // We wrap it in a dummy CTE block or just run parseSQL directly
+                    const parsedProc = this.parseSQL(body, globalRegistry.tables);
+
+                    globalRegistry.procedures[procName] = {
+                        name: procName,
+                        type: 'procedure',
+                        sql: stmt,
+                        dependencies: [],
+                        parsedData: parsedProc
+                    };
+                    
+                    const deps = new Set();
+                    const fromRegex = /\b(?:FROM|JOIN|INTO|UPDATE)\s+(?:(?:[`"\[\]a-zA-Z0-9_]+)\.)?[`"\[\]]*([a-zA-Z0-9_]+)[`"\[\]]*/gi;
+                    let match;
+                    while ((match = fromRegex.exec(body)) !== null) {
+                        const dep = match[1].toLowerCase();
+                        if (!['select', 'insert', 'update', 'delete', 'where', 'set', 'values'].includes(dep)) {
+                            deps.add(dep);
+                        }
+                    }
+                    deps.forEach(dep => {
+                        globalRegistry.procedures[procName].dependencies.push(dep);
+                        globalRegistry.flows.push({ source: dep, target: procName, flowType: 'Procedure Dependency' });
+                    });
+                }
+            } else if (/^\s*INSERT\s+INTO/i.test(stmt)) {
+                // Support ETL script mappings
+                const insertMatch = stmt.match(/INSERT\s+INTO\s+(?:(?:[`"\[\]a-zA-Z0-9_]+)\.)?[`"\[\]]*([a-zA-Z0-9_]+)[`"\[\]]*(?:\s*\([^)]+\))?\s+(SELECT\s+[\s\S]+)/i);
+                if (insertMatch) {
+                    const targetTable = insertMatch[1].toLowerCase();
+                    const insertQuery = insertMatch[2];
+                    
+                    const parsedInsert = this.parseSQL(insertQuery, globalRegistry.tables);
+                    const etlName = `etl_load_${targetTable}`;
+                    
+                    globalRegistry.procedures[etlName] = {
+                        name: etlName,
+                        type: 'procedure',
+                        sql: stmt,
+                        dependencies: [],
+                        parsedData: parsedInsert
+                    };
+                    
+                    Object.keys(parsedInsert.tables).forEach(t => {
+                        if (t !== 'main_query_output') {
+                            globalRegistry.procedures[etlName].dependencies.push(t);
+                            globalRegistry.flows.push({ source: t, target: targetTable, flowType: 'ETL Data Flow' });
+                        }
+                    });
+                }
+            }
+        });
+
+        return globalRegistry;
+    },
+
+    parseDDL(ddlText) {
+        const schemas = {};
+        if (!ddlText || !ddlText.trim()) return schemas;
+
+        const startT = performance.now();
+        
+        // Extract table-level comments before they are stripped
+        const tableComments = {};
+        const commentRegex = /(?:(?:--.*$|\/\*[\s\S]*?\*\/)\s*)+CREATE\s+TABLE\s+(?:IF\s+NOT\s+EXISTS\s+)?(?:(?:[`"\[\]a-zA-Z0-9_]+)\.)?[`"\[\]]*([a-zA-Z0-9_]+)[`"\[\]]*/gim;
+        let cMatch;
+        while ((cMatch = commentRegex.exec(ddlText)) !== null) {
+            const tbl = cMatch[1].replace(/[`"\[\]]/g, '').toLowerCase();
+            const fullMatch = cMatch[0];
+            const commentsOnly = fullMatch.substring(0, fullMatch.indexOf('CREATE')).trim();
+            if (commentsOnly) {
+                // Clean up comment syntax
+                let cleanComment = commentsOnly
+                    .replace(/^--\s*/gm, '')
+                    .replace(/^\/\*([\s\S]*?)\*\/$/g, '$1')
+                    .replace(/^[ \t]*\*[ \t]*/gm, '') // Clean asterisks from block comments
+                    .trim();
+                tableComments[tbl] = cleanComment;
+            }
+        }
+
+        const cleanedDDL = ddlText.replace(/--.*$/gm, '').replace(/\/\*[\s\S]*?\*\//g, '');
+        
+        const tableHeaderRegex = /CREATE\s+TABLE\s+(?:IF\s+NOT\s+EXISTS\s+)?(?:(?:[`"\[\]a-zA-Z0-9_]+)\.)?[`"\[\]]*([a-zA-Z0-9_]+)[`"\[\]]*\s*\(/gi;
+        let headerMatch;
+
+        while ((headerMatch = tableHeaderRegex.exec(cleanedDDL)) !== null) {
+            const tableName = headerMatch[1].replace(/[`"\[\]]/g, '').toLowerCase();
+            let bodyStart = tableHeaderRegex.lastIndex;
+            let parenDepth = 1;
+            let bodyEnd = -1;
+
+            for (let i = bodyStart; i < cleanedDDL.length; i++) {
+                if (cleanedDDL[i] === '(') parenDepth++;
+                else if (cleanedDDL[i] === ')') parenDepth--;
+                if (parenDepth === 0) {
+                    bodyEnd = i;
+                    break;
+                }
+            }
+
+            if (bodyEnd !== -1) {
+                const body = cleanedDDL.substring(bodyStart, bodyEnd);
+                const columns = [];
+                const lines = [];
+                let current = '';
+                let innerDepth = 0;
+
+                for (let i = 0; i < body.length; i++) {
+                    const char = body[i];
+                    if (char === '(') innerDepth++;
+                    else if (char === ')') innerDepth--;
+                    if (char === ',' && innerDepth === 0) {
+                        lines.push(current.trim());
+                        current = '';
+                    } else {
+                        current += char;
+                    }
+                }
+                if (current.trim()) lines.push(current.trim());
+
+                for (const line of lines) {
+                    if (!line) continue;
+                    if (/^PRIMARY\s+KEY/i.test(line)) {
+                        const pkMatch = line.match(/\(([^)]+)\)/);
+                        if (pkMatch) {
+                            const pkCols = pkMatch[1].split(',').map(s => s.replace(/[`"\[\]]/g, '').trim().toLowerCase());
+                            columns.forEach(col => { if (pkCols.includes(col.name)) col.isPK = true; });
+                        }
+                        continue;
+                    }
+                    if (/FOREIGN\s+KEY/i.test(line) && /REFERENCES/i.test(line)) {
+                        const fkMatch = line.match(/FOREIGN\s+KEY\s*(?:\([^\)]*\))?\s*\([`"\[\]]*([a-zA-Z0-9_]+)[`"\[\]]*\)\s*REFERENCES\s+(?:[`"\[\]a-zA-Z0-9_]+\.)?[`"\[\]]*([a-zA-Z0-9_]+)[`"\[\]]*\s*\([`"\[\]]*([a-zA-Z0-9_]+)[`"\[\]]*\)/i);
+                        if (fkMatch) {
+                            const fkColName = fkMatch[1].replace(/[`"\[\]]/g, '').toLowerCase();
+                            const targetTable = fkMatch[2].replace(/[`"\[\]]/g, '').toLowerCase();
+                            const targetCol = fkMatch[3].replace(/[`"\[\]]/g, '').toLowerCase();
+                            columns.forEach(col => {
+                                if (col.name === fkColName) {
+                                    col.isFK = true;
+                                    col.references = `${targetTable}(${targetCol})`;
+                                }
+                            });
+                        }
+                        continue;
+                    }
+                    if (/^(?:CONSTRAINT|INDEX|KEY|UNIQUE|CHECK|PERIOD|WITH|ON)\b/i.test(line)) continue;
+
+                    const parts = line.split(/\s+/);
+                    if (parts.length >= 2) {
+                        const colName = parts[0].replace(/[`"\[\]]/g, '').toLowerCase();
+                        if (!colName || ['constraint', 'primary', 'foreign', 'unique', 'check', 'index', 'key'].includes(colName)) continue;
+
+                        const dataType = parts[1].replace(/[`"\[\]]/g, '').toUpperCase();
+                        const isPK = /PRIMARY\s+KEY/i.test(line);
+                        const isFK = /REFERENCES\s+(?:[`"\[\]a-zA-Z0-9_]+\.)?[`"\[\]]*([a-zA-Z0-9_]+)[`"\[\]]*/i.test(line);
+                        let references = null;
+                        if (isFK) {
+                            const refMatch = line.match(/REFERENCES\s+(?:[`"\[\]a-zA-Z0-9_]+\.)?[`"\[\]]*([a-zA-Z0-9_]+)[`"\[\]]*\s*\([`"\[\]]*([a-zA-Z0-9_]+)[`"\[\]]*\)/i);
+                            if (refMatch) references = `${refMatch[1].replace(/[`"\[\]]/g, '').toLowerCase()}(${refMatch[2].replace(/[`"\[\]]/g, '').trim().toLowerCase()})`;
+                        }
+
+                        columns.push({
+                            name: colName,
+                            type: dataType,
+                            isPK: isPK,
+                            isFK: isFK,
+                            references: references
+                        });
+                    }
+                }
+
+                schemas[tableName] = { 
+                    name: tableName, 
+                    description: tableComments[tableName] || null,
+                    columns: columns,
+                    rawDDL: ddlText.substring(bodyStart - headerMatch[0].length, bodyEnd + 1)
+                };
+                tableHeaderRegex.lastIndex = bodyEnd + 1;
+            }
+        }
+

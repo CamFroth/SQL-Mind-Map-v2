@@ -15,7 +15,7 @@
     --text-muted: #555555;
     --cte-teal: #006644;
     --out-orange: #CC4400;
-    --font-stack: Arial, Helvetica, sans-serif;
+    --font-stack: 'Inter', 'Segoe UI', 'Roboto', 'Helvetica Neue', Arial, sans-serif;
     --font-mono: 'Consolas', 'Courier New', Courier, monospace;
 }
 

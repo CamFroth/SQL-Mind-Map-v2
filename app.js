@@ -1,4 +1,4 @@
-/**
+﻿/**
  * ============================================================================
  * SQL MIND MAP ENGINE - INTERACTIVE COLUMN-TO-COLUMN LINEAGE & DRAGGABLE CANVAS
  * ============================================================================
@@ -374,749 +374,7 @@ ORDER BY ot.order_total DESC;`;
 // 2. ZERO-BACKTRACKING LINEAR PARSER ENGINE (`SQLMindMapParser`)
 // ============================================================================
 
-const SQLMindMapParser = {
-    splitBulkScript(bulkText) {
-        const statements = [];
-        let currentStmt = '';
-        let inString = false;
-        let inComment = false;
-        let inBlockComment = false;
-
-        for (let i = 0; i < bulkText.length; i++) {
-            const char = bulkText[i];
-            const nextChar = bulkText[i + 1] || '';
-
-            if (inString) {
-                currentStmt += char;
-                if (char === "'") inString = false;
-                continue;
-            }
-            if (inComment) {
-                currentStmt += char;
-                if (char === '\n') inComment = false;
-                continue;
-            }
-            if (inBlockComment) {
-                currentStmt += char;
-                if (char === '*' && nextChar === '/') {
-                    currentStmt += '/';
-                    i++;
-                    inBlockComment = false;
-                }
-                continue;
-            }
-
-            if (char === "'") {
-                inString = true;
-                currentStmt += char;
-            } else if (char === '-' && nextChar === '-') {
-                inComment = true;
-                currentStmt += char;
-            } else if (char === '/' && nextChar === '*') {
-                inBlockComment = true;
-                currentStmt += char;
-            } else if (char === ';') {
-                if (currentStmt.trim()) statements.push(currentStmt.trim());
-                currentStmt = '';
-            } else {
-                currentStmt += char;
-                if (currentStmt.endsWith('\nGO\n') || currentStmt.endsWith('\nGO\r\n')) {
-                    const stmt = currentStmt.substring(0, currentStmt.lastIndexOf('GO')).trim();
-                    if (stmt) statements.push(stmt);
-                    currentStmt = '';
-                }
-            }
-        }
-        if (currentStmt.trim()) statements.push(currentStmt.trim());
-        return statements;
-    },
-
-    processBulkScript(statements) {
-        const globalRegistry = {
-            tables: {},
-            views: {},
-            procedures: {},
-            functions: {},
-            flows: [],
-            aliasMap: {}
-        };
-        
-        let ddlTextAcc = '';
-        const nonDDLStatements = [];
-
-        // Pass 1: Extract pure DDL (tables) and parse schemas, separate out logic (views/procs)
-        statements.forEach(stmt => {
-            if (/^\s*CREATE\s+TABLE/i.test(stmt)) {
-                ddlTextAcc += stmt + ';\n';
-            } else {
-                nonDDLStatements.push(stmt);
-            }
-        });
-
-        globalRegistry.tables = this.parseDDL(ddlTextAcc);
-
-        // Pass 2: Parse Views, Procedures, Data Flows
-        nonDDLStatements.forEach(stmt => {
-            if (/^\s*CREATE\s+VIEW/i.test(stmt)) {
-                const viewMatch = stmt.match(/CREATE\s+VIEW\s+(?:(?:[`"\[\]a-zA-Z0-9_]+)\.)?[`"\[\]]*([a-zA-Z0-9_]+)[`"\[\]]*\s+AS\s+([\s\S]+)/i);
-                if (viewMatch) {
-                    const viewName = viewMatch[1].toLowerCase();
-                    const viewQuery = viewMatch[2];
-                    
-                    // Treat view as a query
-                    const parsedView = this.parseSQL(viewQuery, globalRegistry.tables);
-
-                    globalRegistry.views[viewName] = {
-                        name: viewName,
-                        type: 'view',
-                        sql: viewQuery,
-                        dependencies: [],
-                        parsedData: parsedView
-                    };
-                    
-                    // Merge parsedView dependencies into globalRegistry
-                    Object.keys(parsedView.tables).forEach(t => {
-                        if (t !== 'main_query_output') {
-                            if (!globalRegistry.views[viewName].dependencies.includes(t)) {
-                                globalRegistry.views[viewName].dependencies.push(t);
-                            }
-                            globalRegistry.flows.push({ source: t, target: viewName, flowType: 'View Dependency' });
-                        }
-                    });
-                }
-            } else if (/^\s*CREATE\s+PROCEDURE/i.test(stmt) || /^\s*CREATE\s+PROC/i.test(stmt)) {
-                const procMatch = stmt.match(/CREATE\s+PROC(?:EDURE)?\s+(?:(?:[`"\[\]a-zA-Z0-9_]+)\.)?[`"\[\]]*([a-zA-Z0-9_]+)[`"\[\]]*([\s\S]+)/i);
-                if (procMatch) {
-                    const procName = procMatch[1].toLowerCase();
-                    const body = procMatch[2];
-                    
-                    // Try to parse the proc body as a giant query to map its internal flow
-                    // We wrap it in a dummy CTE block or just run parseSQL directly
-                    const parsedProc = this.parseSQL(body, globalRegistry.tables);
-
-                    globalRegistry.procedures[procName] = {
-                        name: procName,
-                        type: 'procedure',
-                        sql: stmt,
-                        dependencies: [],
-                        parsedData: parsedProc
-                    };
-                    
-                    const deps = new Set();
-                    const fromRegex = /\b(?:FROM|JOIN|INTO|UPDATE)\s+(?:(?:[`"\[\]a-zA-Z0-9_]+)\.)?[`"\[\]]*([a-zA-Z0-9_]+)[`"\[\]]*/gi;
-                    let match;
-                    while ((match = fromRegex.exec(body)) !== null) {
-                        const dep = match[1].toLowerCase();
-                        if (!['select', 'insert', 'update', 'delete', 'where', 'set', 'values'].includes(dep)) {
-                            deps.add(dep);
-                        }
-                    }
-                    deps.forEach(dep => {
-                        globalRegistry.procedures[procName].dependencies.push(dep);
-                        globalRegistry.flows.push({ source: dep, target: procName, flowType: 'Procedure Dependency' });
-                    });
-                }
-            } else if (/^\s*INSERT\s+INTO/i.test(stmt)) {
-                // Support ETL script mappings
-                const insertMatch = stmt.match(/INSERT\s+INTO\s+(?:(?:[`"\[\]a-zA-Z0-9_]+)\.)?[`"\[\]]*([a-zA-Z0-9_]+)[`"\[\]]*(?:\s*\([^)]+\))?\s+(SELECT\s+[\s\S]+)/i);
-                if (insertMatch) {
-                    const targetTable = insertMatch[1].toLowerCase();
-                    const insertQuery = insertMatch[2];
-                    
-                    const parsedInsert = this.parseSQL(insertQuery, globalRegistry.tables);
-                    const etlName = `etl_load_${targetTable}`;
-                    
-                    globalRegistry.procedures[etlName] = {
-                        name: etlName,
-                        type: 'procedure',
-                        sql: stmt,
-                        dependencies: [],
-                        parsedData: parsedInsert
-                    };
-                    
-                    Object.keys(parsedInsert.tables).forEach(t => {
-                        if (t !== 'main_query_output') {
-                            globalRegistry.procedures[etlName].dependencies.push(t);
-                            globalRegistry.flows.push({ source: t, target: targetTable, flowType: 'ETL Data Flow' });
-                        }
-                    });
-                }
-            }
-        });
-
-        return globalRegistry;
-    },
-
-    parseDDL(ddlText) {
-        const schemas = {};
-        if (!ddlText || !ddlText.trim()) return schemas;
-
-        const startT = performance.now();
-        
-        // Extract table-level comments before they are stripped
-        const tableComments = {};
-        const commentRegex = /(?:(?:--.*$|\/\*[\s\S]*?\*\/)\s*)+CREATE\s+TABLE\s+(?:IF\s+NOT\s+EXISTS\s+)?(?:(?:[`"\[\]a-zA-Z0-9_]+)\.)?[`"\[\]]*([a-zA-Z0-9_]+)[`"\[\]]*/gim;
-        let cMatch;
-        while ((cMatch = commentRegex.exec(ddlText)) !== null) {
-            const tbl = cMatch[1].replace(/[`"\[\]]/g, '').toLowerCase();
-            const fullMatch = cMatch[0];
-            const commentsOnly = fullMatch.substring(0, fullMatch.indexOf('CREATE')).trim();
-            if (commentsOnly) {
-                // Clean up comment syntax
-                let cleanComment = commentsOnly
-                    .replace(/^--\s*/gm, '')
-                    .replace(/^\/\*([\s\S]*?)\*\/$/g, '$1')
-                    .replace(/^[ \t]*\*[ \t]*/gm, '') // Clean asterisks from block comments
-                    .trim();
-                tableComments[tbl] = cleanComment;
-            }
-        }
-
-        const cleanedDDL = ddlText.replace(/--.*$/gm, '').replace(/\/\*[\s\S]*?\*\//g, '');
-        
-        const tableHeaderRegex = /CREATE\s+TABLE\s+(?:IF\s+NOT\s+EXISTS\s+)?(?:(?:[`"\[\]a-zA-Z0-9_]+)\.)?[`"\[\]]*([a-zA-Z0-9_]+)[`"\[\]]*\s*\(/gi;
-        let headerMatch;
-
-        while ((headerMatch = tableHeaderRegex.exec(cleanedDDL)) !== null) {
-            const tableName = headerMatch[1].replace(/[`"\[\]]/g, '').toLowerCase();
-            let bodyStart = tableHeaderRegex.lastIndex;
-            let parenDepth = 1;
-            let bodyEnd = -1;
-
-            for (let i = bodyStart; i < cleanedDDL.length; i++) {
-                if (cleanedDDL[i] === '(') parenDepth++;
-                else if (cleanedDDL[i] === ')') parenDepth--;
-                if (parenDepth === 0) {
-                    bodyEnd = i;
-                    break;
-                }
-            }
-
-            if (bodyEnd !== -1) {
-                const body = cleanedDDL.substring(bodyStart, bodyEnd);
-                const columns = [];
-                const lines = [];
-                let current = '';
-                let innerDepth = 0;
-
-                for (let i = 0; i < body.length; i++) {
-                    const char = body[i];
-                    if (char === '(') innerDepth++;
-                    else if (char === ')') innerDepth--;
-                    if (char === ',' && innerDepth === 0) {
-                        lines.push(current.trim());
-                        current = '';
-                    } else {
-                        current += char;
-                    }
-                }
-                if (current.trim()) lines.push(current.trim());
-
-                for (const line of lines) {
-                    if (!line) continue;
-                    if (/^PRIMARY\s+KEY/i.test(line)) {
-                        const pkMatch = line.match(/\(([^)]+)\)/);
-                        if (pkMatch) {
-                            const pkCols = pkMatch[1].split(',').map(s => s.replace(/[`"\[\]]/g, '').trim().toLowerCase());
-                            columns.forEach(col => { if (pkCols.includes(col.name)) col.isPK = true; });
-                        }
-                        continue;
-                    }
-                    if (/FOREIGN\s+KEY/i.test(line) && /REFERENCES/i.test(line)) {
-                        const fkMatch = line.match(/FOREIGN\s+KEY\s*(?:\([^\)]*\))?\s*\([`"\[\]]*([a-zA-Z0-9_]+)[`"\[\]]*\)\s*REFERENCES\s+(?:[`"\[\]a-zA-Z0-9_]+\.)?[`"\[\]]*([a-zA-Z0-9_]+)[`"\[\]]*\s*\([`"\[\]]*([a-zA-Z0-9_]+)[`"\[\]]*\)/i);
-                        if (fkMatch) {
-                            const fkColName = fkMatch[1].replace(/[`"\[\]]/g, '').toLowerCase();
-                            const targetTable = fkMatch[2].replace(/[`"\[\]]/g, '').toLowerCase();
-                            const targetCol = fkMatch[3].replace(/[`"\[\]]/g, '').toLowerCase();
-                            columns.forEach(col => {
-                                if (col.name === fkColName) {
-                                    col.isFK = true;
-                                    col.references = `${targetTable}(${targetCol})`;
-                                }
-                            });
-                        }
-                        continue;
-                    }
-                    if (/^(?:CONSTRAINT|INDEX|KEY|UNIQUE|CHECK|PERIOD|WITH|ON)\b/i.test(line)) continue;
-
-                    const parts = line.split(/\s+/);
-                    if (parts.length >= 2) {
-                        const colName = parts[0].replace(/[`"\[\]]/g, '').toLowerCase();
-                        if (!colName || ['constraint', 'primary', 'foreign', 'unique', 'check', 'index', 'key'].includes(colName)) continue;
-
-                        const dataType = parts[1].replace(/[`"\[\]]/g, '').toUpperCase();
-                        const isPK = /PRIMARY\s+KEY/i.test(line);
-                        const isFK = /REFERENCES\s+(?:[`"\[\]a-zA-Z0-9_]+\.)?[`"\[\]]*([a-zA-Z0-9_]+)[`"\[\]]*/i.test(line);
-                        let references = null;
-                        if (isFK) {
-                            const refMatch = line.match(/REFERENCES\s+(?:[`"\[\]a-zA-Z0-9_]+\.)?[`"\[\]]*([a-zA-Z0-9_]+)[`"\[\]]*\s*\([`"\[\]]*([a-zA-Z0-9_]+)[`"\[\]]*\)/i);
-                            if (refMatch) references = `${refMatch[1].replace(/[`"\[\]]/g, '').toLowerCase()}(${refMatch[2].replace(/[`"\[\]]/g, '').trim().toLowerCase()})`;
-                        }
-
-                        columns.push({
-                            name: colName,
-                            type: dataType,
-                            isPK: isPK,
-                            isFK: isFK,
-                            references: references
-                        });
-                    }
-                }
-
-                schemas[tableName] = { 
-                    name: tableName, 
-                    description: tableComments[tableName] || null,
-                    columns: columns,
-                    rawDDL: ddlText.substring(bodyStart - headerMatch[0].length, bodyEnd + 1)
-                };
-                tableHeaderRegex.lastIndex = bodyEnd + 1;
-            }
-        }
-
-        const elapsed = (performance.now() - startT).toFixed(2);
-        addDiagnosticLog('info', `DDL parsed in ${elapsed}ms: identified ${Object.keys(schemas).length} source schemas.`);
-        return schemas;
-    },
-
-    parseSQL(sqlText, ddlSchemas = {}) {
-        const startT = performance.now();
-        const result = {
-            tables: {},
-            ctes: {},
-            joins: [],
-            flows: [],
-            aliasMap: {},
-            diagnosticLogs: []
-        };
-
-        if (!sqlText || !sqlText.trim()) return result;
-
-        const cleanedSQL = sqlText.replace(/--.*$/gm, '').replace(/\/\*[\s\S]*?\*\//g, '');
-        let mainQueryText = cleanedSQL;
-        const withMatch = cleanedSQL.match(/^\s*WITH\s+(?:RECURSIVE\s+)?/i);
-
-        if (withMatch) {
-            let cursor = withMatch[0].length;
-            while (cursor < cleanedSQL.length) {
-                const nextPart = cleanedSQL.substring(cursor);
-                const cteHeaderMatch = nextPart.match(/^\s*([a-zA-Z0-9_]+)\s+AS\s*\(/i);
-                if (!cteHeaderMatch) break;
-
-                const cteName = cteHeaderMatch[1].toLowerCase();
-                let parenStart = cursor + cteHeaderMatch[0].length - 1;
-                let parenDepth = 0;
-                let parenEnd = -1;
-
-                for (let i = parenStart; i < cleanedSQL.length; i++) {
-                    if (cleanedSQL[i] === '(') parenDepth++;
-                    else if (cleanedSQL[i] === ')') parenDepth--;
-                    if (parenDepth === 0) {
-                        parenEnd = i;
-                        break;
-                    }
-                }
-
-                if (parenEnd !== -1) {
-                    const cteQuery = cleanedSQL.substring(parenStart + 1, parenEnd).trim();
-                    result.ctes[cteName] = {
-                        name: cteName,
-                        sql: cteQuery,
-                        columns: [],
-                        dependencies: []
-                    };
-                    result.tables[cteName] = {
-                        name: cteName,
-                        type: 'cte',
-                        columns: [],
-                        sql: cteQuery
-                    };
-                    addDiagnosticLog('info', `Detected CTE block: "${cteName}"`);
-
-                    cursor = parenEnd + 1;
-                    while (cursor < cleanedSQL.length && /\s/.test(cleanedSQL[cursor])) cursor++;
-                    if (cleanedSQL[cursor] === ',') {
-                        cursor++;
-                    } else {
-                        mainQueryText = cleanedSQL.substring(cursor).trim();
-                        break;
-                    }
-                } else {
-                    break;
-                }
-            }
-        }
-
-        result.tables['main_query_output'] = {
-            name: 'Final Query Result',
-            type: 'output',
-            columns: [],
-            sql: mainQueryText
-        };
-
-        // Extract selected column hints for CTEs and Output node to allow exact column-to-column arrows!
-        // Handles UNION / UNION ALL / INTERSECT / EXCEPT by splitting into arms and merging.
-        const extractSelectColumns = (queryStr) => {
-            // Split the query into UNION / UNION ALL / INTERSECT / EXCEPT arms
-            const splitUnionArms = (sql) => {
-                const arms = [];
-                let depth = 0, current = '', i = 0;
-                while (i < sql.length) {
-                    const ch = sql[i];
-                    if (ch === '(') { depth++; current += ch; i++; continue; }
-                    if (ch === ')') { depth--; current += ch; i++; continue; }
-                    if (depth === 0) {
-                        const remaining = sql.substring(i);
-                        const setOpMatch = remaining.match(/^\s*\b(UNION\s+ALL|UNION|INTERSECT|EXCEPT)\b\s*/i);
-                        if (setOpMatch) {
-                            arms.push(current.trim());
-                            current = '';
-                            i += setOpMatch[0].length;
-                            continue;
-                        }
-                    }
-                    current += ch;
-                    i++;
-                }
-                if (current.trim()) arms.push(current.trim());
-                return arms.length > 0 ? arms : [sql];
-            };
-
-            const extractFromOneSelect = (selectStr) => {
-                const cols = [];
-                const selectMatch = selectStr.match(/^\s*SELECT\s+(?:DISTINCT\s+|TOP\s+\d+\s+)?/i);
-                if (!selectMatch) return cols;
-                
-                // Find FROM at depth 0 to delimit the column list
-                let afterSelect = selectStr.substring(selectMatch[0].length);
-                let fromIdx = -1, depth = 0;
-                for (let j = 0; j < afterSelect.length; j++) {
-                    if (afterSelect[j] === '(') depth++;
-                    else if (afterSelect[j] === ')') depth--;
-                    if (depth === 0 && /\bFROM\b/i.test(afterSelect.substring(j, j + 5))) {
-                        fromIdx = j;
-                        break;
-                    }
-                }
-                const colList = fromIdx !== -1 ? afterSelect.substring(0, fromIdx) : afterSelect;
-
-                const rawItems = [];
-                let curr = '', d = 0;
-                for (let j = 0; j < colList.length; j++) {
-                    const ch = colList[j];
-                    if (ch === '(') d++;
-                    else if (ch === ')') d--;
-                    if (ch === ',' && d === 0) {
-                        rawItems.push(curr.trim());
-                        curr = '';
-                    } else {
-                        curr += ch;
-                    }
-                }
-                if (curr.trim()) rawItems.push(curr.trim());
-
-                rawItems.forEach(item => {
-                    if (!item || item.startsWith('--')) return;
-                    const asMatch = item.match(/^(?:([a-zA-Z0-9_]+)\.)?([a-zA-Z0-9_]+)(?:\s+(?:AS\s+)?([a-zA-Z0-9_]+))?$/i);
-                    if (asMatch) {
-                        const tblPrefix = asMatch[1] ? asMatch[1].toLowerCase() : null;
-                        const srcCol = asMatch[2].toLowerCase();
-                        const outCol = asMatch[3] ? asMatch[3].toLowerCase() : srcCol;
-                        cols.push({ name: outCol, type: 'COL', tblPrefix: tblPrefix, srcCol: srcCol });
-                    } else {
-                        const exprAs = item.match(/\bAS\s+([a-zA-Z0-9_]+)$/i) || item.match(/[\.\s]([a-zA-Z0-9_]+)$/);
-                        const outCol = exprAs ? exprAs[1].toLowerCase() : 'expr_' + cols.length;
-                        const innerCol = item.match(/([a-zA-Z0-9_]+)\.([a-zA-Z0-9_]+)/);
-                        let tblPrefix = null, srcCol = null;
-                        if (innerCol) {
-                            tblPrefix = innerCol[1].toLowerCase();
-                            srcCol = innerCol[2].toLowerCase();
-                        }
-                        cols.push({ name: outCol, type: 'EXPR', tblPrefix: tblPrefix, srcCol: srcCol });
-                    }
-                });
-                return cols;
-            };
-
-            const arms = splitUnionArms(queryStr);
-            if (arms.length <= 1) {
-                return extractFromOneSelect(queryStr);
-            }
-
-            // First arm defines output column names; subsequent arms merge srcTables
-            const primaryCols = extractFromOneSelect(arms[0]);
-            for (let a = 1; a < arms.length; a++) {
-                const armCols = extractFromOneSelect(arms[a]);
-                for (let c = 0; c < primaryCols.length && c < armCols.length; c++) {
-                    const pc = primaryCols[c];
-                    const ac = armCols[c];
-                    // Merge additional tblPrefix/srcCol references from other arms
-                    if (!pc.unionSources) {
-                        pc.unionSources = [];
-                        if (pc.tblPrefix || pc.srcCol) {
-                            pc.unionSources.push({ tblPrefix: pc.tblPrefix, srcCol: pc.srcCol });
-                        }
-                    }
-                    if (ac.tblPrefix || ac.srcCol) {
-                        pc.unionSources.push({ tblPrefix: ac.tblPrefix, srcCol: ac.srcCol });
-                    }
-                }
-            }
-            return primaryCols;
-        };
-
-        for (const cteName of Object.keys(result.ctes)) {
-            result.tables[cteName].columns = extractSelectColumns(result.ctes[cteName].sql);
-        }
-        result.tables['main_query_output'].columns = extractSelectColumns(mainQueryText);
-
-        const findSchema = (tblName) => {
-            if (!tblName || !ddlSchemas) return null;
-            const clean = tblName.replace(/[`"\[\]]/g, '').split('.').pop().toLowerCase();
-            for (const key of Object.keys(ddlSchemas)) {
-                const cleanKey = key.replace(/[`"\[\]]/g, '').split('.').pop().toLowerCase();
-                if (cleanKey === clean) return ddlSchemas[key];
-            }
-            return null;
-        };
-
-        const parseBlock = (sqlBlock, blockOwnerName, isCTE = false) => {
-            if (!sqlBlock) return;
-            
-            const fromRegex = /\bFROM\s+(?:(?:[`"\[\]a-zA-Z0-9_]+)\.)?[`"\[\]]*([a-zA-Z0-9_]+)[`"\[\]]*(?:\s+(?:AS\s+)?([a-zA-Z0-9_]+))?/gi;
-            let fromMatch;
-            while ((fromMatch = fromRegex.exec(sqlBlock)) !== null) {
-                let tableName = fromMatch[1].replace(/[`"\[\]]/g, '').split('.').pop().toLowerCase();
-                let alias = fromMatch[2] ? fromMatch[2].replace(/[`"\[\]]/g, '').toLowerCase() : tableName;
-                
-                if (!['select', 'where', 'group', 'order', 'inner', 'left', 'right', 'outer', 'join', 'union', 'all', 'intersect', 'except'].includes(tableName)) {
-                    const isUpstreamCTE = !!result.ctes[tableName];
-                    if (!isUpstreamCTE && !result.tables[tableName]) {
-                        const schemaInfo = findSchema(tableName);
-                        result.tables[tableName] = {
-                            name: tableName,
-                            type: 'table',
-                            columns: schemaInfo ? schemaInfo.columns : [],
-                            hasDDL: !!(schemaInfo && schemaInfo.columns && schemaInfo.columns.length > 0),
-                            rawDDL: schemaInfo ? schemaInfo.rawDDL : null
-                        };
-                        addDiagnosticLog('info', `Detected Source Table: "${tableName}"`);
-                    }
-
-                    result.aliasMap[alias] = tableName;
-                    result.aliasMap[tableName] = tableName;
-
-                    if (isCTE && result.ctes[blockOwnerName]) {
-                        if (!result.ctes[blockOwnerName].dependencies.includes(tableName)) {
-                            result.ctes[blockOwnerName].dependencies.push(tableName);
-                        }
-                        if (!result.flows.some(f => f.source === tableName && f.target === blockOwnerName)) {
-                            result.flows.push({ source: tableName, target: blockOwnerName, flowType: 'Data Flow' });
-                        }
-                    } else if (!isCTE) {
-                        if (!result.flows.some(f => f.source === tableName && f.target === 'main_query_output')) {
-                            result.flows.push({ source: tableName, target: 'main_query_output', flowType: 'Query Flow' });
-                        }
-                    }
-                }
-            }
-
-            const joinRegex = /\b(?:(INNER|LEFT|RIGHT|FULL|CROSS)\s+)?JOIN\s+(?:(?:[`"\[\]a-zA-Z0-9_]+)\.)?[`"\[\]]*([a-zA-Z0-9_]+)[`"\[\]]*(?:\s+(?:AS\s+)?([a-zA-Z0-9_]+))?(?:\s+ON\s+([^;\n]+))?/gi;
-            let jMatch;
-            while ((jMatch = joinRegex.exec(sqlBlock)) !== null) {
-                let joinType = jMatch[1] ? `${jMatch[1].toUpperCase()} JOIN` : 'INNER JOIN';
-                let tableName = jMatch[2].replace(/[`"\[\]]/g, '').split('.').pop().toLowerCase();
-                let alias = jMatch[3] ? jMatch[3].replace(/[`"\[\]]/g, '').toLowerCase() : tableName;
-                
-                let rawCondition = jMatch[4] || '';
-                const clauseIdx = rawCondition.search(/\b(?:WHERE|GROUP|ORDER|LIMIT|HAVING|UNION|INTERSECT|EXCEPT|INNER|LEFT|RIGHT|FULL|CROSS|JOIN)\b/i);
-                if (clauseIdx !== -1) {
-                    rawCondition = rawCondition.substring(0, clauseIdx);
-                }
-                let condition = rawCondition.trim() || 'Cross / Natural Join';
-
-                const isUpstreamCTE = !!result.ctes[tableName];
-                if (!isUpstreamCTE && !result.tables[tableName]) {
-                    const schemaInfo = findSchema(tableName);
-                    result.tables[tableName] = {
-                        name: tableName,
-                        type: 'table',
-                        columns: schemaInfo ? schemaInfo.columns : [],
-                        hasDDL: !!(schemaInfo && schemaInfo.columns && schemaInfo.columns.length > 0),
-                        rawDDL: schemaInfo ? schemaInfo.rawDDL : null
-                    };
-                    addDiagnosticLog('info', `Detected Table via join: "${tableName}"`);
-                }
-
-                result.aliasMap[alias] = tableName;
-                result.aliasMap[tableName] = tableName;
-
-                let leftTable = fromMatch ? fromMatch[1].split('.').pop().toLowerCase() : blockOwnerName;
-                if (condition && condition !== 'Cross / Natural Join') {
-                    const condParts = condition.match(/([a-zA-Z0-9_]+)\.[a-zA-Z0-9_]+\s*=\s*([a-zA-Z0-9_]+)\.[a-zA-Z0-9_]+/);
-                    if (condParts) {
-                        let alias1 = condParts[1].toLowerCase();
-                        let alias2 = condParts[2].toLowerCase();
-                        let t1 = result.aliasMap[alias1] || alias1;
-                        let t2 = result.aliasMap[alias2] || alias2;
-                        if (t1 === tableName) leftTable = t2;
-                        else if (t2 === tableName) leftTable = t1;
-                    }
-                }
-
-                const joinKey = `${leftTable}->${tableName}:${joinType}`;
-                if (!result.joins.some(j => j.source === leftTable && j.target === tableName && j.joinType === joinType && j.blockOwner === blockOwnerName)) {
-                    result.joins.push({
-                        source: leftTable,
-                        target: tableName,
-                        joinType: joinType,
-                        condition: condition,
-                        blockOwner: blockOwnerName
-                    });
-                }
-
-                if (isCTE && result.ctes[blockOwnerName]) {
-                    if (!result.ctes[blockOwnerName].dependencies.includes(tableName)) {
-                        result.ctes[blockOwnerName].dependencies.push(tableName);
-                    }
-                    if (!result.flows.some(f => f.source === tableName && f.target === blockOwnerName && f.flowType === 'Join Flow')) {
-                        result.flows.push({ source: tableName, target: blockOwnerName, flowType: 'Join Flow' });
-                    }
-                } else if (!isCTE) {
-                    if (!result.flows.some(f => f.source === tableName && f.target === 'main_query_output' && f.flowType === 'Join Flow')) {
-                        result.flows.push({ source: tableName, target: 'main_query_output', flowType: 'Join Flow' });
-                    }
-                }
-            }
-        };
-
-        for (const cteName of Object.keys(result.ctes)) {
-            parseBlock(result.ctes[cteName].sql, cteName, true);
-        }
-        parseBlock(mainQueryText, 'main_query_output', false);
-
-        // Link target columns to their specific source tables (`srcTable`) for precise lineage arrows
-        const linkColumnsForEntity = (entityKey) => {
-            const entity = result.tables[entityKey];
-            if (!entity || !entity.columns) return;
-            const upstreamTables = result.flows.filter(f => f.target === entityKey).map(f => f.source);
-            entity.columns.forEach(col => {
-                col.srcTables = [];
-
-                // If this column has unionSources (from UNION arms), resolve all of them
-                if (col.unionSources && col.unionSources.length > 0) {
-                    col.unionSources.forEach(us => {
-                        if (us.tblPrefix && result.aliasMap[us.tblPrefix]) {
-                            const mapped = result.aliasMap[us.tblPrefix];
-                            if (!col.srcTable) col.srcTable = mapped;
-                            if (!col.srcTables.includes(mapped)) col.srcTables.push(mapped);
-                        } else if (us.srcCol) {
-                            for (const upKey of upstreamTables) {
-                                const upTbl = result.tables[upKey];
-                                if (upTbl && upTbl.columns && upTbl.columns.some(c => c.name.toLowerCase() === us.srcCol)) {
-                                    if (!col.srcTable) col.srcTable = upKey;
-                                    if (!col.srcTables.includes(upKey)) col.srcTables.push(upKey);
-                                }
-                            }
-                        }
-                    });
-                } else if (col.tblPrefix && result.aliasMap[col.tblPrefix]) {
-                    const mapped = result.aliasMap[col.tblPrefix];
-                    col.srcTable = mapped;
-                    col.srcTables.push(mapped);
-                } else if (col.srcCol) {
-                    for (const upKey of upstreamTables) {
-                        const upTbl = result.tables[upKey];
-                        if (upTbl && upTbl.columns && upTbl.columns.some(c => c.name.toLowerCase() === col.srcCol)) {
-                            if (!col.srcTable) col.srcTable = upKey;
-                            if (!col.srcTables.includes(upKey)) col.srcTables.push(upKey);
-                        }
-                    }
-                }
-
-                if (col.srcTables.length === 0 && upstreamTables.length === 1) {
-                    col.srcTable = upstreamTables[0];
-                    col.srcTables.push(upstreamTables[0]);
-                }
-            });
-        };
-
-        for (const cteName of Object.keys(result.ctes)) {
-            linkColumnsForEntity(cteName);
-        }
-        linkColumnsForEntity('main_query_output');
-
-        // Ensure hasDDL and rawDDL accurately reflect DDL definitions across all source tables
-        Object.keys(result.tables).forEach((key) => {
-            const entity = result.tables[key];
-            if (entity.type === 'table') {
-                const schemaInfo = ddlSchemas[entity.name] || ddlSchemas[entity.name.toLowerCase()];
-                entity.hasDDL = !!(schemaInfo && schemaInfo.columns && schemaInfo.columns.length > 0);
-                entity.rawDDL = schemaInfo ? schemaInfo.rawDDL : null;
-            }
-        });
-
-        const elapsed = (performance.now() - startT).toFixed(2);
-        addDiagnosticLog('success', `SQL analysis completed in ${elapsed}ms: ${Object.keys(result.tables).length} entities, ${result.joins.length} joins.`);
-        return result;
-    },
-
-    extractQueryColumnsForTable(sqlText, tableName, parsedData) {
-        const requiredCols = new Set();
-        if (!tableName || !parsedData || !parsedData.tables) return requiredCols;
-
-        const targetTable = tableName.toLowerCase();
-
-        // 1. Check all downstream entities' columns (CTEs and final output)
-        Object.values(parsedData.tables).forEach(entity => {
-            if (!entity.columns) return;
-            entity.columns.forEach(col => {
-                // Direct source match
-                if (col.srcTable === targetTable && col.srcCol) {
-                    requiredCols.add(col.srcCol.toLowerCase());
-                }
-                // Multiple source match (e.g. coalesced)
-                if (col.srcTables && col.srcTables.includes(targetTable) && col.srcCol) {
-                    requiredCols.add(col.srcCol.toLowerCase());
-                }
-                // Union arms sources
-                if (col.unionSources) {
-                    col.unionSources.forEach(us => {
-                        const mapped = us.tblPrefix ? (parsedData.aliasMap[us.tblPrefix.toLowerCase()] || us.tblPrefix.toLowerCase()) : null;
-                        if (mapped === targetTable && us.srcCol) {
-                            requiredCols.add(us.srcCol.toLowerCase());
-                        }
-                    });
-                }
-            });
-        });
-
-        // 2. Check join conditions where this table is involved
-        if (parsedData.joins) {
-            parsedData.joins.forEach(j => {
-                if (j.condition && j.condition !== 'Cross / Natural Join') {
-                    // Match multiple equality conditions if any
-                    const condMatch = j.condition.match(/([a-zA-Z0-9_]+)\.([a-zA-Z0-9_]+)\s*=\s*([a-zA-Z0-9_]+)\.([a-zA-Z0-9_]+)/g);
-                    if (condMatch) {
-                        condMatch.forEach(part => {
-                            const m = part.match(/([a-zA-Z0-9_]+)\.([a-zA-Z0-9_]+)\s*=\s*([a-zA-Z0-9_]+)\.([a-zA-Z0-9_]+)/);
-                            if (m) {
-                                const a1 = m[1].toLowerCase(), c1 = m[2].toLowerCase();
-                                const a2 = m[3].toLowerCase(), c2 = m[4].toLowerCase();
-                                const t1 = parsedData.aliasMap[a1] || a1;
-                                const t2 = parsedData.aliasMap[a2] || a2;
-                                if (t1 === targetTable) requiredCols.add(c1);
-                                if (t2 === targetTable) requiredCols.add(c2);
-                            }
-                        });
-                    }
-                }
-            });
-        }
-
-        return requiredCols;
-    }
-};
-
+// SQLMindMapParser is now in parser.js
 // ============================================================================
 // 2B. TABLE SOURCES REPORT GENERATOR
 // ============================================================================
@@ -1155,7 +413,7 @@ function generateTableSourcesReport(parsedData, sqlText) {
                 blockOwner: j.blockOwner
             }));
 
-        // Downstream consumers — which CTEs or output reference this table
+        // Downstream consumers â€” which CTEs or output reference this table
         const consumers = parsedData.flows
             .filter(f => f.source === key)
             .map(f => ({
@@ -1233,7 +491,7 @@ function renderTableSourcesReportHTML(report) {
 
     report.tables.forEach(tbl => {
         const ddlBadge = tbl.hasDDL
-            ? '<span class="tsr-badge tsr-badge-ddl-yes">DDL ✔</span>'
+            ? '<span class="tsr-badge tsr-badge-ddl-yes">DDL âœ”</span>'
             : '<span class="tsr-badge tsr-badge-ddl-no">No DDL</span>';
 
         const aliasText = tbl.aliases.length > 0
@@ -1279,7 +537,7 @@ function renderTableSourcesReportHTML(report) {
             });
             html += `</ul>`;
         } else if (tbl.hasDDL) {
-            html += `<span class="tsr-no-data">All DDL columns are referenced ✔</span>`;
+            html += `<span class="tsr-no-data">All DDL columns are referenced âœ”</span>`;
         } else {
             html += `<span class="tsr-no-data">Attach DDL to compare</span>`;
         }
@@ -1331,7 +589,7 @@ function generateTableSourcesPlainText(report) {
     text += `${'='.repeat(60)}\n\n`;
 
     report.tables.forEach(tbl => {
-        text += `TABLE: ${tbl.name.toUpperCase()}${tbl.hasDDL ? ' [DDL ✔]' : ' [No DDL]'}`;
+        text += `TABLE: ${tbl.name.toUpperCase()}${tbl.hasDDL ? ' [DDL âœ”]' : ' [No DDL]'}`;
         if (tbl.aliases.length > 0) text += ` (aliases: ${tbl.aliases.join(', ')})`;
         text += `\n${'-'.repeat(40)}\n`;
 
@@ -1345,7 +603,7 @@ function generateTableSourcesPlainText(report) {
             text += `  Joins (${tbl.joins.length}):\n`;
             tbl.joins.forEach(j => {
                 const blockLabel = j.blockOwner === 'main_query_output' ? 'Final Query' : j.blockOwner;
-                text += `    ${j.joinType} → ${j.partner} [in: ${blockLabel}] ON ${j.condition}\n`;
+                text += `    ${j.joinType} â†’ ${j.partner} [in: ${blockLabel}] ON ${j.condition}\n`;
             });
         }
 
@@ -1370,7 +628,7 @@ function generateTableSourcesCSV(report) {
             escapeCsv(tbl.aliases.join('; ')),
             escapeCsv(tbl.usedColumns.join('; ')),
             escapeCsv(tbl.unusedDDLColumns.join('; ')),
-            escapeCsv(tbl.joins.map(j => `${j.joinType} → ${j.partner} ON ${j.condition}`).join('; ')),
+            escapeCsv(tbl.joins.map(j => `${j.joinType} â†’ ${j.partner} ON ${j.condition}`).join('; ')),
             escapeCsv(tbl.consumers.map(c => c.name === 'main_query_output' ? 'Final Query Output' : c.name).join('; '))
         ].join(',') + '\n';
     });
@@ -2036,7 +1294,7 @@ function renderNativeSVGCanvas(parsedData, keepExistingPositions = false) {
             warnIcon.setAttribute('font-size', '14');
             warnIcon.setAttribute('title', 'No CREATE TABLE script attached. Double click to add.');
             warnIcon.style.cursor = 'pointer';
-            warnIcon.textContent = '⚠️';
+            warnIcon.textContent = 'âš ï¸';
             g.appendChild(warnIcon);
         }
 
@@ -2052,7 +1310,7 @@ function renderNativeSVGCanvas(parsedData, keepExistingPositions = false) {
             let prefix = col.isPK ? 'PK ' : (col.isFK ? 'FK ' : '   ');
             let renameSuffix = '';
             if (col.srcCol && col.srcCol.toLowerCase() !== col.name.toLowerCase()) {
-                renameSuffix = ` (← ${col.tblPrefix ? col.tblPrefix + '.' : ''}${col.srcCol})`;
+                renameSuffix = ` (â† ${col.tblPrefix ? col.tblPrefix + '.' : ''}${col.srcCol})`;
             }
             colText.textContent = `${prefix}${col.name}${renameSuffix} [${col.type}]`;
             g.appendChild(colText);
@@ -2066,7 +1324,7 @@ function renderNativeSVGCanvas(parsedData, keepExistingPositions = false) {
             noColText.setAttribute('font-size', '11');
             noColText.setAttribute('font-style', 'italic');
             noColText.setAttribute('fill', '#D97706');
-            noColText.textContent = '⚠️ Double-click to attach CREATE TABLE';
+            noColText.textContent = 'âš ï¸ Double-click to attach CREATE TABLE';
             g.appendChild(noColText);
         }
 
@@ -2341,7 +1599,7 @@ function populateNodeInspector(entity, nodeId) {
 
             let sourceInfo = '-';
             if (col.srcCol && col.srcCol.toLowerCase() !== col.name.toLowerCase()) {
-                sourceInfo = `<span style="background: #FEF3C7; color: #92400E; padding: 2px 6px; border-radius: 4px; font-size: 11px; font-weight: bold;">Renamed ← ${escapeHTML(col.tblPrefix ? col.tblPrefix + '.' : '')}${escapeHTML(col.srcCol)}</span>`;
+                sourceInfo = `<span style="background: #FEF3C7; color: #92400E; padding: 2px 6px; border-radius: 4px; font-size: 11px; font-weight: bold;">Renamed â† ${escapeHTML(col.tblPrefix ? col.tblPrefix + '.' : '')}${escapeHTML(col.srcCol)}</span>`;
             } else if (col.srcCol) {
                 sourceInfo = `<span style="color: #64748B; font-size: 11px;">${escapeHTML(col.tblPrefix ? col.tblPrefix + '.' : '')}${escapeHTML(col.srcCol)}</span>`;
             }
@@ -2606,7 +1864,7 @@ function submitDDLModal() {
     });
 
     if (missingCols.length > 0) {
-        errorBox.textContent = `⚠️ Column Mismatch Error: The CREATE TABLE script does not align with the columns defined/referenced by your SQL query for table '${currentModalTableName}'. Missing required column(s): ${missingCols.map(c => `'${c}'`).join(', ')}.`;
+        errorBox.textContent = `âš ï¸ Column Mismatch Error: The CREATE TABLE script does not align with the columns defined/referenced by your SQL query for table '${currentModalTableName}'. Missing required column(s): ${missingCols.map(c => `'${c}'`).join(', ')}.`;
         errorBox.style.display = 'block';
         return;
     }
@@ -2715,6 +1973,100 @@ document.addEventListener('DOMContentLoaded', () => {
         });
     }
 
+
+    // MERMAID EXPORT
+    // ============================================================================
+    function generateMermaid(parsedData) {
+        if (!parsedData || !parsedData.tables) return '';
+        
+        let md = 'flowchart LR\n';
+        
+        md += '    classDef sourceTable fill:#F8FAFC,stroke:#CBD5E1,stroke-width:1px,color:#003366;\n';
+        md += '    classDef cteNode fill:#F0FDF4,stroke:#BBF7D0,stroke-width:1px,color:#166534;\n';
+        md += '    classDef tempTable fill:#FDF4FF,stroke:#F0ABFC,stroke-width:1px,color:#86198F;\n';
+        md += '    classDef outputQuery fill:#FFF7ED,stroke:#FED7AA,stroke-width:2px,color:#9A3412;\n\n';
+
+        const safeId = (name) => name.replace(/[^a-zA-Z0-9]/g, '_');
+        
+        Object.keys(parsedData.tables).forEach(key => {
+            const t = parsedData.tables[key];
+            const id = safeId(key);
+            let shapeL = '(', shapeR = ')';
+            let className = 'sourceTable';
+            let label = t.name;
+            
+            if (t.type === 'cte') {
+                className = 'cteNode';
+            } else if (t.type === 'temp_table') {
+                className = 'tempTable';
+            } else if (t.type === 'output') {
+                className = 'outputQuery';
+                shapeL = '[['; shapeR = ']]';
+                label = 'Final Query';
+            } else {
+                shapeL = '['; shapeR = ']';
+            }
+            
+            md += `    ${id}${shapeL}"${label}"${shapeR}:::${className}\n`;
+        });
+        
+        md += '\n';
+
+        if (parsedData.flows) {
+            parsedData.flows.forEach(flow => {
+                const src = safeId(flow.source);
+                const tgt = safeId(flow.target);
+                if (flow.source !== flow.target) {
+                    md += `    ${src} --> ${tgt}\n`;
+                }
+            });
+        }
+
+        return md;
+    }
+
+    const mermaidModal = document.getElementById('mermaid-modal');
+    const btnOpenMermaid = document.getElementById('btn-open-mermaid-modal');
+    const btnCloseMermaid = document.getElementById('btn-close-mermaid-modal');
+    const btnCopyMermaid = document.getElementById('btn-copy-mermaid');
+    const mermaidOutput = document.getElementById('mermaid-output');
+
+    if (btnOpenMermaid) {
+        btnOpenMermaid.addEventListener('click', () => {
+            if (!currentParsedData) {
+                alert('Please parse a query first!');
+                return;
+            }
+            if (mermaidOutput) {
+                mermaidOutput.value = generateMermaid(currentParsedData);
+            }
+            if (mermaidModal) mermaidModal.style.display = 'flex';
+        });
+    }
+
+    const closeMermaid = () => {
+        if (mermaidModal) mermaidModal.style.display = 'none';
+    };
+
+    if (btnCloseMermaid) btnCloseMermaid.addEventListener('click', closeMermaid);
+    if (mermaidModal) {
+        mermaidModal.addEventListener('click', (evt) => {
+            if (evt.target === mermaidModal) closeMermaid();
+        });
+    }
+    if (btnCopyMermaid) {
+        btnCopyMermaid.addEventListener('click', () => {
+            if (mermaidOutput) {
+                mermaidOutput.select();
+                document.execCommand('copy');
+                const originalText = btnCopyMermaid.innerText;
+                btnCopyMermaid.innerText = '✅ Copied!';
+                setTimeout(() => btnCopyMermaid.innerText = originalText, 2000);
+            }
+        });
+    }
+
+
     const btnParse = document.getElementById('btn-parse-sql');
     if (btnParse) btnParse.addEventListener('click', () => {
         persistentNodePositions = {};
@@ -2762,8 +2114,8 @@ document.addEventListener('DOMContentLoaded', () => {
             return t;
         }).join('\n\n');
         navigator.clipboard.writeText(logText).then(() => {
-            btnCopyLogs.textContent = '✔ Copied!';
-            setTimeout(() => { btnCopyLogs.textContent = '📋 Copy Logs'; }, 2000);
+            btnCopyLogs.textContent = 'âœ” Copied!';
+            setTimeout(() => { btnCopyLogs.textContent = 'ðŸ“‹ Copy Logs'; }, 2000);
         }).catch(() => {
             alert('Failed to copy logs. Check console or select logs directly.');
         });
@@ -3004,7 +2356,7 @@ document.addEventListener('DOMContentLoaded', () => {
             let changesCount = 0;
 
             if (tier === 1) {
-                // Tier 1: Column Pruning — Dynamically detect CTE columns never referenced downstream
+                // Tier 1: Column Pruning â€” Dynamically detect CTE columns never referenced downstream
                 // Build a set of all columns actually consumed downstream from each CTE
                 const consumedFromCTE = {}; // cteName -> Set of column names consumed downstream
                 Object.keys(parsedData.tables).forEach(tKey => { consumedFromCTE[tKey] = new Set(); });
@@ -3114,7 +2466,7 @@ document.addEventListener('DOMContentLoaded', () => {
                     }
                 }
             } else if (tier === 2) {
-                // Tier 2: Dynamic Scan Consolidation — Detect duplicate base table scans across CTEs
+                // Tier 2: Dynamic Scan Consolidation â€” Detect duplicate base table scans across CTEs
                 // Build map: base table -> list of CTE blocks that scan it directly
                 const baseTableScanners = {}; // baseTable -> [{ cte, alias }]
                 Object.entries(parsedData.tables).forEach(([tKey, tbl]) => {
@@ -3207,7 +2559,7 @@ document.addEventListener('DOMContentLoaded', () => {
                                 if (prev.startsWith(')') && (prev === '),' || prev === ')')) break;
                             }
                             if (inCorrectBlock) {
-                                lines[i] = `${lines[i]} -- [\u26a0\ufe0f TIER 2 REDUNDANCY: JOIN to '${rj.joinedTable}' in CTE '${rj.ownerCTE}' — no output columns from this table are used; join may be removable]`;
+                                lines[i] = `${lines[i]} -- [\u26a0\ufe0f TIER 2 REDUNDANCY: JOIN to '${rj.joinedTable}' in CTE '${rj.ownerCTE}' â€” no output columns from this table are used; join may be removable]`;
                                 changesCount++;
                             }
                         }
@@ -3304,7 +2656,7 @@ document.addEventListener('DOMContentLoaded', () => {
                                 }
                             }
                             if (inFinalBlock) {
-                                lines[i] = `${lines[i]} -- [\u26a0\ufe0f TIER 3 REDUNDANCY: Diamond/loop join — '${d.table}' is ${viaText}]`;
+                                lines[i] = `${lines[i]} -- [\u26a0\ufe0f TIER 3 REDUNDANCY: Diamond/loop join â€” '${d.table}' is ${viaText}]`;
                                 changesCount++;
                                 flaggedDiamonds.add(d.table);
                             }
@@ -3413,7 +2765,7 @@ document.addEventListener('DOMContentLoaded', () => {
             if (outputArea && navigator.clipboard) {
                 navigator.clipboard.writeText(outputArea.value).then(() => {
                     const orig = btnCopyOptQuery.innerHTML;
-                    btnCopyOptQuery.innerHTML = '✅ Copied to Clipboard!';
+                    btnCopyOptQuery.innerHTML = 'âœ… Copied to Clipboard!';
                     btnCopyOptQuery.style.background = '#DCFCE7';
                     btnCopyOptQuery.style.borderColor = '#16A34A';
                     setTimeout(() => {
@@ -3496,7 +2848,7 @@ document.addEventListener('DOMContentLoaded', () => {
             if (navigator.clipboard) {
                 navigator.clipboard.writeText(plainText).then(() => {
                     const orig = btnCopyTableSources.innerHTML;
-                    btnCopyTableSources.innerHTML = '✅ Copied!';
+                    btnCopyTableSources.innerHTML = 'âœ… Copied!';
                     btnCopyTableSources.style.background = '#DCFCE7';
                     btnCopyTableSources.style.borderColor = '#16A34A';
                     setTimeout(() => {
@@ -3697,7 +3049,7 @@ document.addEventListener('DOMContentLoaded', () => {
             const table = registry.tables[t];
             html += `<div style="margin-bottom: 24px; border: 1px solid #E2E8F0; border-radius: 8px; overflow: hidden;">`;
             html += `<div style="background: #F8FAFC; padding: 12px 16px; border-bottom: 1px solid #E2E8F0;">`;
-            html += `<h4 style="margin: 0; color: #0F172A; font-size: 16px;">🗄️ ${escapeHTML(table.name)}</h4>`;
+            html += `<h4 style="margin: 0; color: #0F172A; font-size: 16px;">ðŸ—„ï¸ ${escapeHTML(table.name)}</h4>`;
             if (table.description) {
                 html += `<p style="margin: 4px 0 0 0; font-size: 13px; color: #475569;"><em>${escapeHTML(table.description)}</em></p>`;
             }
@@ -3721,7 +3073,7 @@ document.addEventListener('DOMContentLoaded', () => {
         });
         
         html += '</div>';
-        showModalReport('📖 Data Dictionary', html);
+        showModalReport('ðŸ“– Data Dictionary', html);
     }
 
     function renderImpactAnalysis(registry) {
@@ -3753,11 +3105,11 @@ document.addEventListener('DOMContentLoaded', () => {
                 if (score > 10) severityColor = '#EF4444';
                 
                 html += `<tr>`;
-                html += `<td style="padding: 10px; border-bottom: 1px solid #E2E8F0; font-weight: bold; color: #0F172A;">🗄️ ${escapeHTML(src)}</td>`;
+                html += `<td style="padding: 10px; border-bottom: 1px solid #E2E8F0; font-weight: bold; color: #0F172A;">ðŸ—„ï¸ ${escapeHTML(src)}</td>`;
                 html += `<td style="padding: 10px; border-bottom: 1px solid #E2E8F0;"><span style="background: ${severityColor}; color: white; padding: 2px 8px; border-radius: 12px; font-weight: bold;">${score}</span></td>`;
                 html += `<td style="padding: 10px; border-bottom: 1px solid #E2E8F0; color: #475569;">`;
                 targets.forEach(t => {
-                    html += `<div style="margin-bottom: 4px;">• ${escapeHTML(t.target)} <span style="font-size: 11px; color: #94A3B8;">(${escapeHTML(t.type)})</span></div>`;
+                    html += `<div style="margin-bottom: 4px;">â€¢ ${escapeHTML(t.target)} <span style="font-size: 11px; color: #94A3B8;">(${escapeHTML(t.type)})</span></div>`;
                 });
                 html += `</td>`;
                 html += `</tr>`;
@@ -3766,7 +3118,7 @@ document.addEventListener('DOMContentLoaded', () => {
         }
         
         html += '</div>';
-        showModalReport('💥 Dependency Impact Analysis', html);
+        showModalReport('ðŸ’¥ Dependency Impact Analysis', html);
     }
 
     function renderExplorerTree(registry, filterText = '') {
@@ -3792,9 +3144,9 @@ document.addEventListener('DOMContentLoaded', () => {
             return secHTML;
         };
 
-        html += renderSection('Tables', registry.tables, '🗄️');
-        html += renderSection('Views', registry.views, '👁️');
-        html += renderSection('Stored Procedures', registry.procedures, '⚙️');
+        html += renderSection('Tables', registry.tables, 'ðŸ—„ï¸');
+        html += renderSection('Views', registry.views, 'ðŸ‘ï¸');
+        html += renderSection('Stored Procedures', registry.procedures, 'âš™ï¸');
 
         if (!html) html = '<div style="color: #94A3B8; font-style: italic;">No objects found.</div>';
         tree.innerHTML = html;
@@ -3864,14 +3216,14 @@ document.addEventListener('DOMContentLoaded', () => {
                         btnDict.type = 'button';
                         btnDict.className = 'bom-btn bom-btn-sm';
                         btnDict.style.cssText = 'flex: 1; background: #FFFBEB; color: #B45309; border: 1px solid #FDE68A;';
-                        btnDict.innerHTML = '📖 Data Dictionary';
+                        btnDict.innerHTML = 'ðŸ“– Data Dictionary';
                         btnDict.onclick = () => renderDataDictionary(registry);
                         
                         const btnImpact = document.createElement('button');
                         btnImpact.type = 'button';
                         btnImpact.className = 'bom-btn bom-btn-sm';
                         btnImpact.style.cssText = 'flex: 1; background: #FEE2E2; color: #B91C1C; border: 1px solid #FECACA;';
-                        btnImpact.innerHTML = '💥 Impact Analysis';
+                        btnImpact.innerHTML = 'ðŸ’¥ Impact Analysis';
                         btnImpact.onclick = () => renderImpactAnalysis(registry);
                         
                         actionArea.appendChild(btnDict);
