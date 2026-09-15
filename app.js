@@ -1,4 +1,4 @@
-﻿/**
+/**
  * ============================================================================
  * SQL MIND MAP ENGINE - INTERACTIVE COLUMN-TO-COLUMN LINEAGE & DRAGGABLE CANVAS
  * ============================================================================
@@ -395,6 +395,7 @@ function generateTableSourcesReport(parsedData, sqlText) {
             name: c.name,
             type: c.type,
             isPK: c.isPK || false,
+            isCompositePK: c.isCompositePK || false,
             isFK: c.isFK || false,
             references: c.references || null,
             isUsed: usedColumns.has(c.name.toLowerCase())
@@ -516,7 +517,8 @@ function renderTableSourcesReportHTML(report) {
             tbl.usedColumns.forEach(col => {
                 const ddlCol = tbl.ddlColumns.find(d => d.name === col);
                 const typeStr = ddlCol ? ` <span style="color: #6D28D9;">[${escapeHTML(ddlCol.type)}]</span>` : '';
-                const keyStr = ddlCol && ddlCol.isPK ? ' <span style="color: #DC2626; font-weight: bold;">PK</span>' : (ddlCol && ddlCol.isFK ? ' <span style="color: #2563EB; font-weight: bold;">FK</span>' : '');
+                const pkLabel = (ddlCol && ddlCol.isCompositePK) ? 'PK (Comp)' : 'PK';
+                const keyStr = ddlCol && ddlCol.isPK ? ` <span style="color: #DC2626; font-weight: bold;">${pkLabel}</span>` : (ddlCol && ddlCol.isFK ? ' <span style="color: #2563EB; font-weight: bold;">FK</span>' : '');
                 html += `<li>${escapeHTML(col)}${typeStr}${keyStr}</li>`;
             });
             html += `</ul>`;
@@ -891,10 +893,13 @@ function renderNativeSVGCanvas(parsedData, keepExistingPositions = false) {
         });
 
         let currentY = 40;
+        const showAllCols = document.getElementById('chk-show-all-cols') && document.getElementById('chk-show-all-cols').checked;
+        
         nodes.forEach(key => {
             const entity = parsedData.tables[key];
             const colList = entity.columns || [];
-            const boxHeight = Math.max(140, Math.min(colList.length, 12) * 20 + 56);
+            const displayLimit = showAllCols ? colList.length : Math.min(colList.length, 12);
+            const boxHeight = Math.max(140, displayLimit * 20 + 56);
 
             if (!keepExistingPositions || !persistentNodePositions[key]) {
                 const posX = 60 + d * 460;
@@ -914,7 +919,9 @@ function renderNativeSVGCanvas(parsedData, keepExistingPositions = false) {
         if (!pos || hiddenNodeKeys.has(key)) return;
 
         const colList = entity.columns || [];
-        const displayedCols = colList.slice(0, 12);
+        const showAllCols = document.getElementById('chk-show-all-cols') && document.getElementById('chk-show-all-cols').checked;
+        const colLimit = showAllCols ? colList.length : 12;
+        const displayedCols = colList.slice(0, colLimit);
         displayedCols.forEach((col, i) => {
             const rowY = pos.y + 48 + i * 20;
             colAnchorMap[`${key}.${col.name.toLowerCase()}`] = {
@@ -1108,7 +1115,18 @@ function renderNativeSVGCanvas(parsedData, keepExistingPositions = false) {
         if (tgtEntity && tgtEntity.columns) {
             tgtEntity.columns.forEach(tgtCol => {
                 const matchesSource = (tgtCol.srcTables && tgtCol.srcTables.includes(f.source)) || (tgtCol.srcTable === f.source);
-                if (matchesSource && tgtCol.srcCol) {
+                
+                if (tgtCol.sourceCols && tgtCol.sourceCols.length > 0) {
+                    tgtCol.sourceCols.forEach(sc => {
+                        let scTbl = sc.tblPrefix ? (parsedData.aliasMap[sc.tblPrefix.toLowerCase()] || sc.tblPrefix.toLowerCase()) : null;
+                        if (!scTbl && parsedData.tables[f.source] && parsedData.tables[f.source].columns.some(c => c.name.toLowerCase() === sc.srcCol.toLowerCase())) {
+                            scTbl = f.source; 
+                        }
+                        if (scTbl === f.source || (!scTbl && matchesSource)) {
+                            colPairs.push({ srcCol: sc.srcCol, tgtCol: tgtCol.name });
+                        }
+                    });
+                } else if (matchesSource && tgtCol.srcCol) {
                     colPairs.push({ srcCol: tgtCol.srcCol, tgtCol: tgtCol.name });
                 } else if (!tgtCol.srcTable && (!tgtCol.srcTables || tgtCol.srcTables.length === 0) && parsedData.tables[f.source] && parsedData.tables[f.source].columns) {
                     const hasCol = parsedData.tables[f.source].columns.some(c => c.name.toLowerCase() === (tgtCol.srcCol || tgtCol.name).toLowerCase());
@@ -1128,9 +1146,9 @@ function renderNativeSVGCanvas(parsedData, keepExistingPositions = false) {
                 const anc2 = colAnchorMap[`${f.target}.${pair.tgtCol.toLowerCase()}`];
 
                 let startX = pos1.x + pos1.width;
-                let startY = pos1.y + pos1.height / 2;
+                let startY = pos1.y + pos1.height - 14;
                 let endX = pos2.x;
-                let endY = pos2.y + pos2.height / 2;
+                let endY = pos2.y + pos2.height - 14;
 
                 if (anc1 && anc2) {
                     startX = pos1.x < pos2.x ? anc1.rightX : anc1.leftX;
@@ -1139,14 +1157,14 @@ function renderNativeSVGCanvas(parsedData, keepExistingPositions = false) {
                     endY = anc2.y;
                 } else if (anc2) {
                     startX = pos1.x < pos2.x ? pos1.x + pos1.width : pos1.x;
-                    startY = pos1.y + pos1.height / 2;
+                    startY = pos1.y + pos1.height - 14;
                     endX = pos1.x < pos2.x ? anc2.leftX : anc2.rightX;
                     endY = anc2.y;
                 } else if (anc1) {
                     startX = pos1.x < pos2.x ? anc1.rightX : anc1.leftX;
                     startY = anc1.y;
                     endX = pos1.x < pos2.x ? pos2.x : pos2.x + pos2.width;
-                    endY = pos2.y + pos2.height / 2;
+                    endY = pos2.y + pos2.height - 14;
                 }
 
                 const offset = Math.abs(endX - startX) * 0.4;
@@ -1190,11 +1208,17 @@ function renderNativeSVGCanvas(parsedData, keepExistingPositions = false) {
             return;
         }
 
-        if (addedEdges.has(flowKey) || f.flowType === 'Join Flow') return;
+        // If this source table provides no columns but IS involved in a join within this query block, 
+        // suppress the fallback generic data arrow because the Join arrow already represents its relationship (e.g. as a filter)
+        const hasJoin = parsedData.joins && parsedData.joins.some(j => 
+            (j.source === f.source || j.target === f.source) && j.blockOwner === f.target
+        );
+
+        if (addedEdges.has(flowKey) || f.flowType === 'Join Flow' || hasJoin) return;
         let startX = pos1.x + pos1.width;
-        let startY = pos1.y + pos1.height / 2;
+        let startY = pos1.y + 20; // Top-right of parent
         let endX = pos2.x;
-        let endY = pos2.y + pos2.height / 2;
+        let endY = pos2.y + 20; // Top-left of child
 
         const offset = Math.abs(endX - startX) * 0.4;
         const c1X = startX + (startX < endX ? offset : -offset);
@@ -1294,11 +1318,14 @@ function renderNativeSVGCanvas(parsedData, keepExistingPositions = false) {
             warnIcon.setAttribute('font-size', '14');
             warnIcon.setAttribute('title', 'No CREATE TABLE script attached. Double click to add.');
             warnIcon.style.cursor = 'pointer';
-            warnIcon.textContent = 'âš ï¸';
+            warnIcon.textContent = '⚠️';
             g.appendChild(warnIcon);
         }
 
-        const cols = entity.columns ? entity.columns.slice(0, 12) : [];
+        const showAllCols = document.getElementById('chk-show-all-cols') && document.getElementById('chk-show-all-cols').checked;
+        const colLimit = showAllCols ? (entity.columns ? entity.columns.length : 0) : 12;
+        const cols = entity.columns ? entity.columns.slice(0, colLimit) : [];
+        
         cols.forEach((col, i) => {
             const rowY = pos.y + 48 + i * 20;
             const colText = document.createElementNS(svgNS, 'text');
@@ -1307,10 +1334,10 @@ function renderNativeSVGCanvas(parsedData, keepExistingPositions = false) {
             colText.setAttribute('font-family', 'Consolas, monospace');
             colText.setAttribute('font-size', '11');
             colText.setAttribute('fill', '#222222');
-            let prefix = col.isPK ? 'PK ' : (col.isFK ? 'FK ' : '   ');
+            let prefix = col.isPK ? (col.isCompositePK ? 'CPK ' : 'PK ') : (col.isFK ? 'FK ' : '   ');
             let renameSuffix = '';
             if (col.srcCol && col.srcCol.toLowerCase() !== col.name.toLowerCase()) {
-                renameSuffix = ` (â† ${col.tblPrefix ? col.tblPrefix + '.' : ''}${col.srcCol})`;
+                renameSuffix = ` (← ${col.tblPrefix ? col.tblPrefix + '.' : ''}${col.srcCol})`;
             }
             colText.textContent = `${prefix}${col.name}${renameSuffix} [${col.type}]`;
             g.appendChild(colText);
@@ -1324,19 +1351,19 @@ function renderNativeSVGCanvas(parsedData, keepExistingPositions = false) {
             noColText.setAttribute('font-size', '11');
             noColText.setAttribute('font-style', 'italic');
             noColText.setAttribute('fill', '#D97706');
-            noColText.textContent = 'âš ï¸ Double-click to attach CREATE TABLE';
+            noColText.textContent = '⚠️ Double-click to attach CREATE TABLE';
             g.appendChild(noColText);
         }
 
-        if (entity.columns && entity.columns.length > 12) {
+        if (entity.columns && entity.columns.length > colLimit) {
             const moreText = document.createElementNS(svgNS, 'text');
             moreText.setAttribute('x', pos.x + 10);
-            moreText.setAttribute('y', pos.y + 48 + 12 * 20);
+            moreText.setAttribute('y', pos.y + 48 + colLimit * 20);
             moreText.setAttribute('font-family', 'Consolas, monospace');
             moreText.setAttribute('font-size', '10');
             moreText.setAttribute('font-style', 'italic');
             moreText.setAttribute('fill', '#666666');
-            moreText.textContent = `... (+${entity.columns.length - 12} more columns)`;
+            moreText.textContent = `... (+${entity.columns.length - colLimit} more columns)`;
             g.appendChild(moreText);
         }
 
@@ -1484,7 +1511,23 @@ function getUltimateColumnSources(entityKey, colName, parsedData, visited = new 
         const colDef = (entity.columns || []).find(c => c.name.toLowerCase() === colName.toLowerCase());
         if (colDef) {
             // If the column has unionSources (from UNION arms), trace each arm separately
-            if (colDef.unionSources && colDef.unionSources.length > 0) {
+            if (colDef.sourceCols && colDef.sourceCols.length > 0) {
+                colDef.sourceCols.forEach(sc => {
+                    let upstreamTbl = sc.tblPrefix ? (parsedData.aliasMap[sc.tblPrefix.toLowerCase()] || sc.tblPrefix.toLowerCase()) : null;
+                    if (upstreamTbl && parsedData.tables[upstreamTbl]) {
+                        results.push(...getUltimateColumnSources(upstreamTbl, sc.srcCol, parsedData, new Set(visited)));
+                    } else if (entity.sources && entity.sources.length > 0) {
+                        entity.sources.forEach(srcTbl => {
+                            if (parsedData.tables[srcTbl]) {
+                                const hasCol = (parsedData.tables[srcTbl].columns || []).some(c => c.name.toLowerCase() === sc.srcCol.toLowerCase());
+                                if (hasCol || entity.sources.length === 1) {
+                                    results.push(...getUltimateColumnSources(srcTbl, sc.srcCol, parsedData, new Set(visited)));
+                                }
+                            }
+                        });
+                    }
+                });
+            } else if (colDef.unionSources && colDef.unionSources.length > 0) {
                 colDef.unionSources.forEach(us => {
                     const srcColName = us.srcCol || colDef.srcCol || colName;
                     let upTbl = null;
@@ -1593,7 +1636,8 @@ function populateNodeInspector(entity, nodeId) {
                 <tbody>
         `;
         entity.columns.forEach(col => {
-            let keyStr = col.isPK ? '<span class="badge-pk">PK</span>' : '';
+            let pkLabel = col.isCompositePK ? 'Comp PK' : 'PK';
+            let keyStr = col.isPK ? `<span class="badge-pk">${pkLabel}</span>` : '';
             if (col.isFK) keyStr += '<span class="badge-fk">FK</span>';
             if (!keyStr) keyStr = '-';
 
@@ -1953,6 +1997,22 @@ document.addEventListener('DOMContentLoaded', () => {
 
     const exampleSelect = document.getElementById('example-select');
     if (exampleSelect) {
+        const flatPresets = {};
+        if (window.PRESET_QUERIES) {
+            for (const [folder, queries] of Object.entries(window.PRESET_QUERIES)) {
+                const optgroup = document.createElement('optgroup');
+                optgroup.label = folder;
+                queries.forEach(q => {
+                    flatPresets[q.id] = q;
+                    const option = document.createElement('option');
+                    option.value = q.id;
+                    option.textContent = q.name;
+                    optgroup.appendChild(option);
+                });
+                exampleSelect.appendChild(optgroup);
+            }
+        }
+
         exampleSelect.addEventListener('change', (evt) => {
             const val = evt.target.value;
             if (val === 'bom') {
@@ -1964,6 +2024,9 @@ document.addEventListener('DOMContentLoaded', () => {
             } else if (val === 'redundancy') {
                 document.getElementById('ddl-input').value = REDUNDANCY_TEST_DDL.trim();
                 document.getElementById('sql-input').value = REDUNDANCY_TEST_SQL.trim();
+            } else if (flatPresets[val]) {
+                document.getElementById('ddl-input').value = flatPresets[val].ddlText;
+                document.getElementById('sql-input').value = flatPresets[val].sqlText;
             }
             persistentNodePositions = {};
             entityCustomColors = {};
@@ -2968,6 +3031,15 @@ document.addEventListener('DOMContentLoaded', () => {
         });
     }
 
+    const chkShowAllCols = document.getElementById('chk-show-all-cols');
+    if (chkShowAllCols) {
+        chkShowAllCols.addEventListener('change', () => {
+            if (currentParsedData && currentEngine === 'svg') {
+                renderNativeSVGCanvas(currentParsedData, true);
+            }
+        });
+    }
+
     // Panel Resizing Splitters (Left and Right)
     const splitterLeft = document.getElementById('splitter-left');
     const leftPanel = document.querySelector('.bom-left-panel');
@@ -3060,7 +3132,10 @@ document.addEventListener('DOMContentLoaded', () => {
             
             table.columns.forEach(col => {
                 const constraints = [];
-                if (col.isPK) constraints.push('<span style="color: #D97706; font-weight: bold;">PK</span>');
+                if (col.isPK) {
+                    const pkLabel = col.isCompositePK ? 'PK (Composite)' : 'PK';
+                    constraints.push(`<span style="color: #D97706; font-weight: bold;">${pkLabel}</span>`);
+                }
                 if (col.isFK) constraints.push(`<span style="color: #2563EB; font-weight: bold;">FK -> ${escapeHTML(col.references)}</span>`);
                 
                 html += `<tr>`;

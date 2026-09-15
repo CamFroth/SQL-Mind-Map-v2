@@ -71,7 +71,8 @@ const SQLMindMapParser = {
         const nonDDLStatements = [];
 
         statements.forEach(stmt => {
-            if (/^\s*CREATE\s+TABLE/i.test(stmt)) {
+            const cleanStmt = stmt.replace(/--.*$/gm, '').replace(/\/\*[\s\S]*?\*\//g, '').trim();
+            if (/^CREATE\s+TABLE/i.test(cleanStmt) || /^ALTER\s+TABLE/i.test(cleanStmt) || /^CREATE\s+UNIQUE\s+(?:NONCLUSTERED\s+)?INDEX/i.test(cleanStmt)) {
                 ddlTextAcc += stmt + ';\n';
             } else {
                 nonDDLStatements.push(stmt);
@@ -81,8 +82,9 @@ const SQLMindMapParser = {
         globalRegistry.tables = this.parseDDL(ddlTextAcc);
 
         nonDDLStatements.forEach(stmt => {
-            if (/^\s*CREATE\s+VIEW/i.test(stmt)) {
-                const viewMatch = stmt.match(/CREATE\s+VIEW\s+(?:(?:[`"\[\]a-zA-Z0-9_]+)\.)?[`"\[\]]*([a-zA-Z0-9_]+)[`"\[\]]*\s+AS\s+([\s\S]+)/i);
+            const cleanStmt = stmt.replace(/--.*$/gm, '').replace(/\/\*[\s\S]*?\*\//g, '').trim();
+            if (/^CREATE\s+VIEW/i.test(cleanStmt)) {
+                const viewMatch = cleanStmt.match(/CREATE\s+VIEW\s+(?:(?:[`"\[\]a-zA-Z0-9_]+)\.)?[`"\[\]]*([a-zA-Z0-9_]+)[`"\[\]]*\s+AS\s+([\s\S]+)/i);
                 if (viewMatch) {
                     const viewName = viewMatch[1].toLowerCase();
                     const viewQuery = viewMatch[2];
@@ -106,8 +108,8 @@ const SQLMindMapParser = {
                         }
                     });
                 }
-            } else if (/^\s*CREATE\s+PROCEDURE/i.test(stmt) || /^\s*CREATE\s+PROC/i.test(stmt)) {
-                const procMatch = stmt.match(/CREATE\s+PROC(?:EDURE)?\s+(?:(?:[`"\[\]a-zA-Z0-9_]+)\.)?[`"\[\]]*([a-zA-Z0-9_]+)[`"\[\]]*([\s\S]+)/i);
+            } else if (/^CREATE\s+PROCEDURE/i.test(cleanStmt) || /^CREATE\s+PROC\b/i.test(cleanStmt)) {
+                const procMatch = cleanStmt.match(/CREATE\s+PROC(?:EDURE)?\s+(?:(?:[`"\[\]a-zA-Z0-9_]+)\.)?[`"\[\]]*([a-zA-Z0-9_]+)[`"\[\]]*([\s\S]+)/i);
                 if (procMatch) {
                     const procName = procMatch[1].toLowerCase();
                     const body = procMatch[2];
@@ -136,8 +138,8 @@ const SQLMindMapParser = {
                         globalRegistry.flows.push({ source: dep, target: procName, flowType: 'Procedure Dependency' });
                     });
                 }
-            } else if (/^\s*INSERT\s+INTO/i.test(stmt)) {
-                const insertMatch = stmt.match(/INSERT\s+INTO\s+(?:(?:[`"\[\]a-zA-Z0-9_]+)\.)?[`"\[\]]*([a-zA-Z0-9_]+)[`"\[\]]*(?:\s*\([^)]+\))?\s+(SELECT\s+[\s\S]+)/i);
+            } else if (/^INSERT\s+INTO/i.test(cleanStmt)) {
+                const insertMatch = cleanStmt.match(/INSERT\s+INTO\s+(?:(?:[`"\[\]a-zA-Z0-9_]+)\.)?[`"\[\]]*([a-zA-Z0-9_]+)[`"\[\]]*(?:\s*\([^)]+\))?\s+(SELECT\s+[\s\S]+)/i);
                 if (insertMatch) {
                     const targetTable = insertMatch[1].toLowerCase();
                     const insertQuery = insertMatch[2];
@@ -585,16 +587,22 @@ const SQLMindMapParser = {
 
                 for (const line of lines) {
                     if (!line) continue;
-                    if (/^PRIMARY\s+KEY/i.test(line)) {
+                    if (/(?:CONSTRAINT\s+[`"\[\]a-zA-Z0-9_]+\s+)?(?:PRIMARY\s+KEY|UNIQUE)\b/i.test(line)) {
                         const pkMatch = line.match(/\(([^)]+)\)/);
                         if (pkMatch) {
-                            const pkCols = pkMatch[1].split(',').map(s => s.replace(/[`"\[\]]/g, '').trim().toLowerCase());
-                            columns.forEach(col => { if (pkCols.includes(col.name)) col.isPK = true; });
+                            const pkCols = pkMatch[1].split(',').map(s => s.replace(/[`"\[\]]/g, '').replace(/\b(?:ASC|DESC)\b/gi, '').trim().toLowerCase());
+                            const isComposite = pkCols.length > 1;
+                            columns.forEach(col => { 
+                                if (pkCols.includes(col.name)) {
+                                    col.isPK = true;
+                                    if (isComposite) col.isCompositePK = true;
+                                }
+                            });
                         }
                         continue;
                     }
-                    if (/FOREIGN\s+KEY/i.test(line) && /REFERENCES/i.test(line)) {
-                        const fkMatch = line.match(/FOREIGN\s+KEY\s*(?:\([^\)]*\))?\s*\([`"\[\]]*([a-zA-Z0-9_]+)[`"\[\]]*\)\s*REFERENCES\s+(?:[`"\[\]a-zA-Z0-9_]+\.)?[`"\[\]]*([a-zA-Z0-9_]+)[`"\[\]]*\s*\([`"\[\]]*([a-zA-Z0-9_]+)[`"\[\]]*\)/i);
+                    if (/(?:CONSTRAINT\s+[`"\[\]a-zA-Z0-9_]+\s+)?FOREIGN\s+KEY/i.test(line) && /REFERENCES/i.test(line)) {
+                        const fkMatch = line.match(/FOREIGN\s+KEY\s*(?:\([^)]*\))?\s*\([`"\[\]]*([a-zA-Z0-9_]+)[`"\[\]]*\)\s*REFERENCES\s+(?:[`"\[\]a-zA-Z0-9_]+\.)?[`"\[\]]*([a-zA-Z0-9_]+)[`"\[\]]*\s*\([`"\[\]]*([a-zA-Z0-9_]+)[`"\[\]]*\)/i);
                         if (fkMatch) {
                             const fkColName = fkMatch[1].replace(/[`"\[\]]/g, '').toLowerCase();
                             const targetTable = fkMatch[2].replace(/[`"\[\]]/g, '').toLowerCase();
@@ -642,6 +650,57 @@ const SQLMindMapParser = {
                 tableHeaderRegex.lastIndex = bodyEnd + 1;
             }
         }
+
+        // Parse ALTER TABLE constraints
+        const alterRegex = /ALTER\s+TABLE\s+(?:(?:[`"\[\]a-zA-Z0-9_]+)\.)?[`"\[\]]*([a-zA-Z0-9_]+)[`"\[\]]*\s+(?:WITH\s+(?:CHECK|NOCHECK)\s+)?ADD\s+(?:CONSTRAINT\s+[`"\[\]a-zA-Z0-9_]+\s+)?(PRIMARY\s+KEY|FOREIGN\s+KEY)\s*(?:CLUSTERED\s+|NONCLUSTERED\s+)?\(([^)]+)\)(?:\s*REFERENCES\s+(?:(?:[`"\[\]a-zA-Z0-9_]+)\.)?[`"\[\]]*([a-zA-Z0-9_]+)[`"\[\]]*\s*\(([^)]+)\))?/gi;
+        let alterMatch;
+        while ((alterMatch = alterRegex.exec(cleanedDDL)) !== null) {
+            const tableName = alterMatch[1].toLowerCase();
+            const constraintType = alterMatch[2].toUpperCase();
+            const cols = alterMatch[3].split(',').map(s => s.replace(/[`"\[\]]/g, '').replace(/\b(?:ASC|DESC)\b/gi, '').trim().toLowerCase());
+            
+            if (schemas[tableName]) {
+                if (constraintType === 'PRIMARY KEY') {
+                    const isComposite = cols.length > 1;
+                    schemas[tableName].columns.forEach(col => {
+                        if (cols.includes(col.name)) {
+                            col.isPK = true;
+                            if (isComposite) col.isCompositePK = true;
+                        }
+                    });
+                } else if (constraintType === 'FOREIGN KEY' && alterMatch[4] && alterMatch[5]) {
+                    const targetTable = alterMatch[4].toLowerCase();
+                    const targetCols = alterMatch[5].split(',').map(s => s.replace(/[`"\[\]]/g, '').trim().toLowerCase());
+                    cols.forEach((colName, idx) => {
+                        const targetColName = targetCols[idx] || targetCols[0];
+                        schemas[tableName].columns.forEach(col => {
+                            if (col.name === colName) {
+                                col.isFK = true;
+                                col.references = `${targetTable}(${targetColName})`;
+                            }
+                        });
+                    });
+                }
+            }
+        }
+
+        // Parse CREATE UNIQUE INDEX
+        const indexRegex = /CREATE\s+UNIQUE\s+(?:NONCLUSTERED\s+)?INDEX\s+[`"\[\]a-zA-Z0-9_]+\s+ON\s+(?:(?:[`"\[\]a-zA-Z0-9_]+)\.)?[`"\[\]]*([a-zA-Z0-9_]+)[`"\[\]]*\s*\(([^)]+)\)/gi;
+        let indexMatch;
+        while ((indexMatch = indexRegex.exec(cleanedDDL)) !== null) {
+            const tableName = indexMatch[1].toLowerCase();
+            const cols = indexMatch[2].split(',').map(s => s.replace(/[`"\[\]]/g, '').replace(/\b(?:ASC|DESC)\b/gi, '').trim().toLowerCase());
+            if (schemas[tableName]) {
+                const isComposite = cols.length > 1;
+                schemas[tableName].columns.forEach(col => {
+                    if (cols.includes(col.name)) {
+                        col.isPK = true; // Map unique index as PK for IR purposes
+                        if (isComposite) col.isCompositePK = true;
+                    }
+                });
+            }
+        }
+
         return schemas;
     },
 
@@ -837,19 +896,34 @@ const SQLMindMapParser = {
                             for (const alias in localSchemas) {
                                 sourcesToExpand.push({ alias, isInline: true, cols: localSchemas[alias] });
                             }
+                            
+                            // Check explicit dependencies (CTEs) or fallback to data flows (main query)
+                            let deps = [];
                             if (tableName && result.tables[tableName] && result.tables[tableName].dependencies) {
-                                for (const dep of result.tables[tableName].dependencies) {
-                                    if (result.tables[dep]) {
-                                        sourcesToExpand.push({ alias: dep, isInline: false, cols: result.tables[dep].columns || [] });
+                                deps = result.tables[tableName].dependencies;
+                            } else if (tableName && result.flows) {
+                                deps = result.flows.filter(f => f.target === tableName).map(f => f.source);
+                            }
+                            
+                            for (const dep of deps) {
+                                if (result.tables[dep]) {
+                                    sourcesToExpand.push({ alias: dep, isInline: false, cols: result.tables[dep].columns || [] });
+                                } else {
+                                    // Sometimes alias map has the target
+                                    const mapped = localAliasMap[dep];
+                                    if (mapped && result.tables[mapped]) {
+                                        sourcesToExpand.push({ alias: mapped, isInline: false, cols: result.tables[mapped].columns || [] });
                                     }
                                 }
                             }
                         }
                         
+                        let expandedCount = 0;
                         if (sourcesToExpand.length > 0) {
                             for (const src of sourcesToExpand) {
                                 for (const c of src.cols) {
                                     if (c.name === '*') continue; 
+                                    expandedCount++; 
                                     if (src.isInline) {
                                         cols.push({
                                             name: c.name,
@@ -867,7 +941,9 @@ const SQLMindMapParser = {
                                     }
                                 }
                             }
-                            return; // Expanded successfully
+                            if (expandedCount > 0) {
+                                return; // Expanded successfully
+                            }
                         }
                     }
                     
@@ -890,27 +966,33 @@ const SQLMindMapParser = {
                     if (/\bOVER\s*\(/i.test(item)) calcType = 'WINDOW';
                     else if (/\bCASE\s+WHEN\b/i.test(item)) calcType = 'CONDITIONAL';
 
-                    const innerColsMatches = [...item.matchAll(/([a-zA-Z0-9_]+)\.([a-zA-Z0-9_]+)/g)];
-                    let srcCols = [];
-                    if (innerColsMatches.length > 0) {
-                        for (let match of innerColsMatches) {
-                            srcCols.push({ tblPrefix: match[1].toLowerCase(), srcCol: match[2].toLowerCase() });
-                        }
-                    } else {
-                        // Attempt to extract standalone columns (fallback)
-                        const standalone = item.match(/\b([a-zA-Z0-9_]+)\b/g);
-                        if (standalone) {
-                            const sqlKeywords = new Set(['sum', 'count', 'avg', 'min', 'max', 'case', 'when', 'then', 'else', 'end', 'over', 'partition', 'by', 'order', 'desc', 'asc', 'as', 'and', 'or', 'in', 'is', 'not', 'null', 'cast', 'coalesce', 'ifnull', 'round', 'date', 'concat', 'substring', 'left', 'right', 'lead', 'lag']);
-                            for (let word of standalone) {
-                                if (!sqlKeywords.has(word.toLowerCase()) && !/^\d+$/.test(word)) {
-                                    srcCols.push({ tblPrefix: null, srcCol: word.toLowerCase() });
+                    const extractIdentifiers = (exprStr) => {
+                        const identifiers = [];
+                        const words = exprStr.match(/[a-zA-Z0-9_]+(\.[a-zA-Z0-9_]+)?/g) || [];
+                        const sqlKeywords = new Set(['CASE', 'WHEN', 'THEN', 'ELSE', 'END', 'AS', 'AND', 'OR', 'IS', 'NULL', 'IN', 'EXISTS', 'NOT', 'CAST', 'CONVERT', 'OVER', 'PARTITION', 'BY', 'ORDER', 'ASC', 'DESC', 'NULLS', 'FIRST', 'LAST', 'COALESCE', 'ISNULL', 'IFNULL', 'NULLIF', 'COUNT', 'SUM', 'AVG', 'MIN', 'MAX', 'DATEADD', 'DATEDIFF', 'DATEPART', 'YEAR', 'MONTH', 'DAY', 'GETDATE', 'CURRENT_TIMESTAMP', 'ROUND', 'DATE', 'CONCAT', 'SUBSTRING', 'LEFT', 'RIGHT', 'LEAD', 'LAG']);
+                        for (const word of words) {
+                            if (/^\d+(\.\d+)?$/.test(word)) continue;
+                            if (sqlKeywords.has(word.toUpperCase())) continue;
+                            if (/^[a-zA-Z_][a-zA-Z0-9_]*(\.[a-zA-Z0-9_]+)?$/.test(word)) {
+                                const parts = word.split('.');
+                                if (parts.length === 2) {
+                                    identifiers.push({ tblPrefix: parts[0].toLowerCase(), srcCol: parts[1].toLowerCase() });
+                                } else {
+                                    identifiers.push({ tblPrefix: null, srcCol: word.toLowerCase() });
                                 }
                             }
                         }
+                        return identifiers;
+                    };
+                    
+                    let exprStr = item;
+                    if (exprAs) {
+                        exprStr = item.substring(0, item.length - exprAs[0].length);
                     }
+                    let sourceCols = extractIdentifiers(exprStr);
 
-                    if (srcCols.length > 0) {
-                        cols.push({ name: outCol, type: 'EXPR', calcType, srcCols });
+                    if (sourceCols.length > 0) {
+                        cols.push({ name: outCol, type: 'EXPR', calcType, sourceCols });
                     } else {
                         cols.push({ name: outCol, type: 'EXPR', calcType });
                     }

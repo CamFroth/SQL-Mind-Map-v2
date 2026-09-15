@@ -21,9 +21,12 @@
             <span class="example-label">Load Example:</span>
             <select id="example-select" class="example-select" title="Choose a preset SQL & schema example to load">
                 <option value="" disabled selected>📁 Choose an example template...</option>
-                <option value="bom">🌤️ Weather Stations & Radar Telemetry</option>
-                <option value="ecom">🛒 E-Commerce Customer Margin Analysis</option>
-                <option value="redundancy">⚠️ Redundancy Benchmark & Optimization Audit</option>
+                <optgroup label="Default Examples">
+                    <option value="bom">🌤️  Weather Stations & Radar Telemetry</option>
+                    <option value="ecom">🛒 E-Commerce Customer Margin Analysis</option>
+                    <option value="redundancy">⚠️  Redundancy Benchmark & Optimization Audit</option>
+                </optgroup>
+                <!-- Dynamically populated by app.js from presets.js -->
             </select>
             <button type="button" class="session-btn" id="btn-save-config" title="Save current SQL, DDL, and diagram layout to a file">
                 💾 Save Config
@@ -153,6 +156,9 @@
                     <button type="button" class="bom-btn bom-btn-sm" id="btn-toggle-final-joins" style="background: #FFF7ED; color: #9A3412; border: 1px solid #FED7AA; font-weight: bold; display: flex; align-items: center; gap: 6px;" title="Toggle visibility of joins used in final output query">
                         🔥 Final Joins: <span id="final-joins-status" style="color: #C2410C;">ON</span>
                     </button>
+                    <label style="display: flex; align-items: center; gap: 4px; font-size: 12px; font-weight: bold; color: #334155; margin-left: 10px; cursor: pointer;" title="If unchecked, tables with >12 columns will be truncated.">
+                        <input type="checkbox" id="chk-show-all-cols" style="cursor: pointer;"> Show All Columns
+                    </label>
                 </div>
                 <div class="canvas-controls">
                     <button type="button" class="bom-btn btn-reset-hidden" id="btn-reset-hidden" style="display: none;" title="Click to unhide all right-click hidden boxes">
@@ -382,6 +388,7 @@
     </div>
 
     <script src="parser.js"></script>
+    <script src="presets.js"></script>
     <script src="app.js"></script>
     <script>
         if ('serviceWorker' in navigator) {

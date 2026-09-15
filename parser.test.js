@@ -61,4 +61,34 @@ END
         expect(registry.procedures['etl_users']).toBeDefined();
         expect(registry.procedures['etl_users'].dependencies).toContain('users');
     });
+    test('SELECT * expands to all source columns', () => {
+        const sql = 'SELECT * FROM test_table';
+        const ddl = 'CREATE TABLE test_table (id INT, name VARCHAR, status VARCHAR);';
+        const schemas = SQLMindMapParser.parseDDL(ddl);
+        const parsed = SQLMindMapParser.parseSQL(sql, schemas);
+        
+        const outputCols = parsed.tables['main_query_output'].columns;
+        expect(outputCols).toBeDefined();
+        // Should expand to exactly 3 columns (id, name, status) instead of just "*"
+        expect(outputCols.length).toBe(3);
+        expect(outputCols[0].name).toBe('id');
+        expect(outputCols[1].name).toBe('name');
+        expect(outputCols[2].name).toBe('status');
+    });
+
+    test('Expressions extract all underlying identifiers', () => {
+        const sql = 'SELECT CASE WHEN a.status > 1 THEN b.value ELSE c.value END AS result_val FROM dummy';
+        const parsed = SQLMindMapParser.parseSQL(sql, {});
+        
+        const outputCols = parsed.tables['main_query_output'].columns;
+        const resultCol = outputCols.find(c => c.name === 'result_val');
+        
+        expect(resultCol).toBeDefined();
+        expect(resultCol.sourceCols).toBeDefined();
+        // Should extract status, value, value
+        expect(resultCol.sourceCols.length).toBe(3);
+        expect(resultCol.sourceCols.some(s => s.tblPrefix === 'a' && s.srcCol === 'status')).toBe(true);
+        expect(resultCol.sourceCols.some(s => s.tblPrefix === 'b' && s.srcCol === 'value')).toBe(true);
+        expect(resultCol.sourceCols.some(s => s.tblPrefix === 'c' && s.srcCol === 'value')).toBe(true);
+    });
 });
