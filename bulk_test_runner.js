@@ -2,10 +2,7 @@ const fs = require('fs');
 const path = require('path');
 const { performance } = require('perf_hooks');
 
-// Mock DOM/Window if necessary, but parser.js seems to just be a plain object
-// We need to eval parser.js into our context or require it
-const parserCode = fs.readFileSync(path.join(__dirname, 'parser.js'), 'utf8');
-eval(parserCode.replace('const SQLMindMapParser =', 'global.SQLMindMapParser =')); 
+const SQLMindMapParser = require('./parser'); 
 
 async function runBulkTest() {
     const filename = process.argv[2] || 'instawdb.sql';

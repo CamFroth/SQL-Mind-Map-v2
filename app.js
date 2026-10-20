@@ -1,3 +1,4 @@
+let currentBulkRegistry = null;
 /**
  * ============================================================================
  * SQL MIND MAP ENGINE - INTERACTIVE COLUMN-TO-COLUMN LINEAGE & DRAGGABLE CANVAS
@@ -414,7 +415,7 @@ function generateTableSourcesReport(parsedData, sqlText) {
                 blockOwner: j.blockOwner
             }));
 
-        // Downstream consumers â€” which CTEs or output reference this table
+        // Downstream consumers — which CTEs or output reference this table
         const consumers = parsedData.flows
             .filter(f => f.source === key)
             .map(f => ({
@@ -492,7 +493,7 @@ function renderTableSourcesReportHTML(report) {
 
     report.tables.forEach(tbl => {
         const ddlBadge = tbl.hasDDL
-            ? '<span class="tsr-badge tsr-badge-ddl-yes">DDL âœ”</span>'
+            ? '<span class="tsr-badge tsr-badge-ddl-yes">DDL ✔</span>'
             : '<span class="tsr-badge tsr-badge-ddl-no">No DDL</span>';
 
         const aliasText = tbl.aliases.length > 0
@@ -539,7 +540,7 @@ function renderTableSourcesReportHTML(report) {
             });
             html += `</ul>`;
         } else if (tbl.hasDDL) {
-            html += `<span class="tsr-no-data">All DDL columns are referenced âœ”</span>`;
+            html += `<span class="tsr-no-data">All DDL columns are referenced ✔</span>`;
         } else {
             html += `<span class="tsr-no-data">Attach DDL to compare</span>`;
         }
@@ -591,7 +592,7 @@ function generateTableSourcesPlainText(report) {
     text += `${'='.repeat(60)}\n\n`;
 
     report.tables.forEach(tbl => {
-        text += `TABLE: ${tbl.name.toUpperCase()}${tbl.hasDDL ? ' [DDL âœ”]' : ' [No DDL]'}`;
+        text += `TABLE: ${tbl.name.toUpperCase()}${tbl.hasDDL ? ' [DDL ✔]' : ' [No DDL]'}`;
         if (tbl.aliases.length > 0) text += ` (aliases: ${tbl.aliases.join(', ')})`;
         text += `\n${'-'.repeat(40)}\n`;
 
@@ -605,7 +606,7 @@ function generateTableSourcesPlainText(report) {
             text += `  Joins (${tbl.joins.length}):\n`;
             tbl.joins.forEach(j => {
                 const blockLabel = j.blockOwner === 'main_query_output' ? 'Final Query' : j.blockOwner;
-                text += `    ${j.joinType} â†’ ${j.partner} [in: ${blockLabel}] ON ${j.condition}\n`;
+                text += `    ${j.joinType} → ${j.partner} [in: ${blockLabel}] ON ${j.condition}\n`;
             });
         }
 
@@ -630,7 +631,7 @@ function generateTableSourcesCSV(report) {
             escapeCsv(tbl.aliases.join('; ')),
             escapeCsv(tbl.usedColumns.join('; ')),
             escapeCsv(tbl.unusedDDLColumns.join('; ')),
-            escapeCsv(tbl.joins.map(j => `${j.joinType} â†’ ${j.partner} ON ${j.condition}`).join('; ')),
+            escapeCsv(tbl.joins.map(j => `${j.joinType} → ${j.partner} ON ${j.condition}`).join('; ')),
             escapeCsv(tbl.consumers.map(c => c.name === 'main_query_output' ? 'Final Query Output' : c.name).join('; '))
         ].join(',') + '\n';
     });
@@ -1643,7 +1644,7 @@ function populateNodeInspector(entity, nodeId) {
 
             let sourceInfo = '-';
             if (col.srcCol && col.srcCol.toLowerCase() !== col.name.toLowerCase()) {
-                sourceInfo = `<span style="background: #FEF3C7; color: #92400E; padding: 2px 6px; border-radius: 4px; font-size: 11px; font-weight: bold;">Renamed â† ${escapeHTML(col.tblPrefix ? col.tblPrefix + '.' : '')}${escapeHTML(col.srcCol)}</span>`;
+                sourceInfo = `<span style="background: #FEF3C7; color: #92400E; padding: 2px 6px; border-radius: 4px; font-size: 11px; font-weight: bold;">Renamed ← ${escapeHTML(col.tblPrefix ? col.tblPrefix + '.' : '')}${escapeHTML(col.srcCol)}</span>`;
             } else if (col.srcCol) {
                 sourceInfo = `<span style="color: #64748B; font-size: 11px;">${escapeHTML(col.tblPrefix ? col.tblPrefix + '.' : '')}${escapeHTML(col.srcCol)}</span>`;
             }
@@ -1908,7 +1909,7 @@ function submitDDLModal() {
     });
 
     if (missingCols.length > 0) {
-        errorBox.textContent = `âš ï¸ Column Mismatch Error: The CREATE TABLE script does not align with the columns defined/referenced by your SQL query for table '${currentModalTableName}'. Missing required column(s): ${missingCols.map(c => `'${c}'`).join(', ')}.`;
+        errorBox.textContent = `⚠️ Column Mismatch Error: The CREATE TABLE script does not align with the columns defined/referenced by your SQL query for table '${currentModalTableName}'. Missing required column(s): ${missingCols.map(c => `'${c}'`).join(', ')}.`;
         errorBox.style.display = 'block';
         return;
     }
@@ -2177,8 +2178,8 @@ document.addEventListener('DOMContentLoaded', () => {
             return t;
         }).join('\n\n');
         navigator.clipboard.writeText(logText).then(() => {
-            btnCopyLogs.textContent = 'âœ” Copied!';
-            setTimeout(() => { btnCopyLogs.textContent = 'ðŸ“‹ Copy Logs'; }, 2000);
+            btnCopyLogs.textContent = '✔ Copied!';
+            setTimeout(() => { btnCopyLogs.textContent = '📋 Copy Logs'; }, 2000);
         }).catch(() => {
             alert('Failed to copy logs. Check console or select logs directly.');
         });
@@ -2419,7 +2420,7 @@ document.addEventListener('DOMContentLoaded', () => {
             let changesCount = 0;
 
             if (tier === 1) {
-                // Tier 1: Column Pruning â€” Dynamically detect CTE columns never referenced downstream
+                // Tier 1: Column Pruning — Dynamically detect CTE columns never referenced downstream
                 // Build a set of all columns actually consumed downstream from each CTE
                 const consumedFromCTE = {}; // cteName -> Set of column names consumed downstream
                 Object.keys(parsedData.tables).forEach(tKey => { consumedFromCTE[tKey] = new Set(); });
@@ -2529,7 +2530,7 @@ document.addEventListener('DOMContentLoaded', () => {
                     }
                 }
             } else if (tier === 2) {
-                // Tier 2: Dynamic Scan Consolidation â€” Detect duplicate base table scans across CTEs
+                // Tier 2: Dynamic Scan Consolidation — Detect duplicate base table scans across CTEs
                 // Build map: base table -> list of CTE blocks that scan it directly
                 const baseTableScanners = {}; // baseTable -> [{ cte, alias }]
                 Object.entries(parsedData.tables).forEach(([tKey, tbl]) => {
@@ -2622,7 +2623,7 @@ document.addEventListener('DOMContentLoaded', () => {
                                 if (prev.startsWith(')') && (prev === '),' || prev === ')')) break;
                             }
                             if (inCorrectBlock) {
-                                lines[i] = `${lines[i]} -- [\u26a0\ufe0f TIER 2 REDUNDANCY: JOIN to '${rj.joinedTable}' in CTE '${rj.ownerCTE}' â€” no output columns from this table are used; join may be removable]`;
+                                lines[i] = `${lines[i]} -- [\u26a0\ufe0f TIER 2 REDUNDANCY: JOIN to '${rj.joinedTable}' in CTE '${rj.ownerCTE}' — no output columns from this table are used; join may be removable]`;
                                 changesCount++;
                             }
                         }
@@ -2719,7 +2720,7 @@ document.addEventListener('DOMContentLoaded', () => {
                                 }
                             }
                             if (inFinalBlock) {
-                                lines[i] = `${lines[i]} -- [\u26a0\ufe0f TIER 3 REDUNDANCY: Diamond/loop join â€” '${d.table}' is ${viaText}]`;
+                                lines[i] = `${lines[i]} -- [\u26a0\ufe0f TIER 3 REDUNDANCY: Diamond/loop join — '${d.table}' is ${viaText}]`;
                                 changesCount++;
                                 flaggedDiamonds.add(d.table);
                             }
@@ -2828,7 +2829,7 @@ document.addEventListener('DOMContentLoaded', () => {
             if (outputArea && navigator.clipboard) {
                 navigator.clipboard.writeText(outputArea.value).then(() => {
                     const orig = btnCopyOptQuery.innerHTML;
-                    btnCopyOptQuery.innerHTML = 'âœ… Copied to Clipboard!';
+                    btnCopyOptQuery.innerHTML = '✅ Copied to Clipboard!';
                     btnCopyOptQuery.style.background = '#DCFCE7';
                     btnCopyOptQuery.style.borderColor = '#16A34A';
                     setTimeout(() => {
@@ -2911,7 +2912,7 @@ document.addEventListener('DOMContentLoaded', () => {
             if (navigator.clipboard) {
                 navigator.clipboard.writeText(plainText).then(() => {
                     const orig = btnCopyTableSources.innerHTML;
-                    btnCopyTableSources.innerHTML = 'âœ… Copied!';
+                    btnCopyTableSources.innerHTML = '✅ Copied!';
                     btnCopyTableSources.style.background = '#DCFCE7';
                     btnCopyTableSources.style.borderColor = '#16A34A';
                     setTimeout(() => {
@@ -3121,7 +3122,7 @@ document.addEventListener('DOMContentLoaded', () => {
             const table = registry.tables[t];
             html += `<div style="margin-bottom: 24px; border: 1px solid #E2E8F0; border-radius: 8px; overflow: hidden;">`;
             html += `<div style="background: #F8FAFC; padding: 12px 16px; border-bottom: 1px solid #E2E8F0;">`;
-            html += `<h4 style="margin: 0; color: #0F172A; font-size: 16px;">ðŸ—„ï¸ ${escapeHTML(table.name)}</h4>`;
+            html += `<h4 style="margin: 0; color: #0F172A; font-size: 16px;">🗄️ ${escapeHTML(table.name)}</h4>`;
             if (table.description) {
                 html += `<p style="margin: 4px 0 0 0; font-size: 13px; color: #475569;"><em>${escapeHTML(table.description)}</em></p>`;
             }
@@ -3148,7 +3149,7 @@ document.addEventListener('DOMContentLoaded', () => {
         });
         
         html += '</div>';
-        showModalReport('ðŸ“– Data Dictionary', html);
+        showModalReport('📖 Data Dictionary', html);
     }
 
     function renderImpactAnalysis(registry) {
@@ -3180,11 +3181,11 @@ document.addEventListener('DOMContentLoaded', () => {
                 if (score > 10) severityColor = '#EF4444';
                 
                 html += `<tr>`;
-                html += `<td style="padding: 10px; border-bottom: 1px solid #E2E8F0; font-weight: bold; color: #0F172A;">ðŸ—„ï¸ ${escapeHTML(src)}</td>`;
+                html += `<td style="padding: 10px; border-bottom: 1px solid #E2E8F0; font-weight: bold; color: #0F172A;">🗄️ ${escapeHTML(src)}</td>`;
                 html += `<td style="padding: 10px; border-bottom: 1px solid #E2E8F0;"><span style="background: ${severityColor}; color: white; padding: 2px 8px; border-radius: 12px; font-weight: bold;">${score}</span></td>`;
                 html += `<td style="padding: 10px; border-bottom: 1px solid #E2E8F0; color: #475569;">`;
                 targets.forEach(t => {
-                    html += `<div style="margin-bottom: 4px;">â€¢ ${escapeHTML(t.target)} <span style="font-size: 11px; color: #94A3B8;">(${escapeHTML(t.type)})</span></div>`;
+                    html += `<div style="margin-bottom: 4px;">• ${escapeHTML(t.target)} <span style="font-size: 11px; color: #94A3B8;">(${escapeHTML(t.type)})</span></div>`;
                 });
                 html += `</td>`;
                 html += `</tr>`;
@@ -3193,7 +3194,7 @@ document.addEventListener('DOMContentLoaded', () => {
         }
         
         html += '</div>';
-        showModalReport('ðŸ’¥ Dependency Impact Analysis', html);
+        showModalReport('💥 Dependency Impact Analysis', html);
     }
 
     function renderExplorerTree(registry, filterText = '') {
@@ -3219,9 +3220,9 @@ document.addEventListener('DOMContentLoaded', () => {
             return secHTML;
         };
 
-        html += renderSection('Tables', registry.tables, 'ðŸ—„ï¸');
-        html += renderSection('Views', registry.views, 'ðŸ‘ï¸');
-        html += renderSection('Stored Procedures', registry.procedures, 'âš™ï¸');
+        html += renderSection('Tables', registry.tables, '🗄️');
+        html += renderSection('Views', registry.views, '👁️');
+        html += renderSection('Stored Procedures', registry.procedures, '⚙️');
 
         if (!html) html = '<div style="color: #94A3B8; font-style: italic;">No objects found.</div>';
         tree.innerHTML = html;
@@ -3274,6 +3275,7 @@ document.addEventListener('DOMContentLoaded', () => {
                 addDiagnosticLog('success', `Found ${statements.length} SQL statements. Parsing objects...`);
                 
                 const registry = SQLMindMapParser.processBulkScript(statements);
+                currentBulkRegistry = registry;
                 addDiagnosticLog('success', `Bulk Parse Complete: ${Object.keys(registry.tables).length} Tables, ${Object.keys(registry.views).length} Views, ${Object.keys(registry.procedures).length} Procedures.`);
                 
                 const explorerSidebar = document.getElementById('bulk-explorer-sidebar');
@@ -3282,24 +3284,26 @@ document.addEventListener('DOMContentLoaded', () => {
                     
                     // Inject action buttons at the top if they don't exist
                     let actionArea = document.getElementById('bulk-action-area');
+                    let btnDict = document.getElementById('bulk-btn-dict');
+                    let btnImpact = document.getElementById('bulk-btn-impact');
                     if (!actionArea) {
                         actionArea = document.createElement('div');
                         actionArea.id = 'bulk-action-area';
                         actionArea.style.cssText = 'display: flex; gap: 8px; margin-bottom: 10px; flex-wrap: wrap;';
                         
-                        const btnDict = document.createElement('button');
+                        btnDict = document.createElement('button');
+                        btnDict.id = 'bulk-btn-dict';
                         btnDict.type = 'button';
                         btnDict.className = 'bom-btn bom-btn-sm';
                         btnDict.style.cssText = 'flex: 1; background: #FFFBEB; color: #B45309; border: 1px solid #FDE68A;';
-                        btnDict.innerHTML = 'ðŸ“– Data Dictionary';
-                        btnDict.onclick = () => renderDataDictionary(registry);
+                        btnDict.innerHTML = '📖 Data Dictionary';
                         
-                        const btnImpact = document.createElement('button');
+                        btnImpact = document.createElement('button');
+                        btnImpact.id = 'bulk-btn-impact';
                         btnImpact.type = 'button';
                         btnImpact.className = 'bom-btn bom-btn-sm';
                         btnImpact.style.cssText = 'flex: 1; background: #FEE2E2; color: #B91C1C; border: 1px solid #FECACA;';
-                        btnImpact.innerHTML = 'ðŸ’¥ Impact Analysis';
-                        btnImpact.onclick = () => renderImpactAnalysis(registry);
+                        btnImpact.innerHTML = '💥 Impact Analysis';
                         
                         actionArea.appendChild(btnDict);
                         actionArea.appendChild(btnImpact);
@@ -3308,15 +3312,17 @@ document.addEventListener('DOMContentLoaded', () => {
                         const searchInput = document.getElementById('bulk-search');
                         searchInput.parentNode.insertBefore(actionArea, searchInput.nextSibling);
                     }
+                    if (btnDict) btnDict.onclick = () => renderDataDictionary(currentBulkRegistry);
+                    if (btnImpact) btnImpact.onclick = () => renderImpactAnalysis(currentBulkRegistry);
                 }
                 
-                renderExplorerTree(registry);
+                renderExplorerTree(currentBulkRegistry);
 
                 const searchInput = document.getElementById('bulk-search');
                 if (searchInput) {
-                    searchInput.addEventListener('input', (ev) => {
-                        renderExplorerTree(registry, ev.target.value);
-                    });
+                    searchInput.oninput = (ev) => {
+                        renderExplorerTree(currentBulkRegistry, ev.target.value);
+                    };
                 }
                 
             } catch (err) {
