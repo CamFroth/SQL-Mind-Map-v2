@@ -3,6 +3,7 @@
 <head>
     <meta charset="UTF-8">
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <meta name="theme-color" content="#001F43">
     <title>SQL Mind Map</title>
     <link rel="manifest" href="manifest.json">
     <link rel="apple-touch-icon" href="icon-192.png">
@@ -11,25 +12,28 @@
 <body>
     <header class="app-header">
         <div class="header-left">
-            <h1 class="app-title">SQL Mind Map</h1>
+            <div class="brand-lockup">
+                <span class="brand-tag">SQL</span>
+                <h1 class="app-title">Mind Map &amp; Lineage</h1>
+            </div>
             <div class="mode-switch" role="tablist" aria-label="Input mode">
-                <button type="button" class="mode-btn active" id="btn-mode-single">Query</button>
+                <button type="button" class="mode-btn active" id="btn-mode-single">Single Query</button>
                 <button type="button" class="mode-btn" id="btn-mode-bulk">Bulk Script</button>
             </div>
         </div>
         <div class="header-actions">
-            <select id="example-select" class="toolbar-select" title="Load preset SQL and schema">
+            <select id="example-select" class="toolbar-select" aria-label="Load preset SQL and schema" title="Load preset SQL and schema">
                 <option value="" disabled selected>Load example...</option>
-                <optgroup label="Examples">
+                <optgroup label="Default Examples">
                     <option value="bom">Weather Stations</option>
                     <option value="ecom">E-Commerce Margin</option>
                     <option value="redundancy">Redundancy Audit</option>
                 </optgroup>
             </select>
-            <button type="button" class="toolbar-btn" id="btn-save-config" title="Save SQL, DDL, and layout to JSON">Save</button>
-            <button type="button" class="toolbar-btn" id="btn-import-config" title="Import saved session JSON">Import</button>
+            <button type="button" class="toolbar-btn toolbar-btn--dark" id="btn-save-config" title="Save SQL, DDL, and layout to JSON">Save</button>
+            <button type="button" class="toolbar-btn toolbar-btn--dark" id="btn-import-config" title="Import saved session JSON">Import</button>
             <input type="file" id="file-import-config" accept=".json,.mindmap" style="display: none;">
-            <button type="button" class="toolbar-btn" id="btn-clear-all" title="Clear inputs and diagram">Clear</button>
+            <button type="button" class="toolbar-btn toolbar-btn--dark" id="btn-clear-all" title="Clear inputs and diagram">Clear</button>
         </div>
     </header>
 
@@ -38,11 +42,11 @@
         <section class="panel left-panel">
             <div id="single-query-container" class="editor-container">
                 <div class="editor-header">
-                    <div class="editor-tabs">
+                    <div class="editor-tabs" role="tablist">
                         <button type="button" class="bom-tab active" data-tab="sql-tab">SQL Query</button>
                         <button type="button" class="bom-tab" data-tab="ddl-tab">DDL Schema</button>
                     </div>
-                    <button type="button" class="btn-primary" id="btn-parse-sql" title="Parse SQL and render lineage graph (Ctrl+Enter)">Parse</button>
+                    <button type="button" class="btn-primary" id="btn-parse-sql" title="Parse SQL and render lineage graph (Ctrl+Enter)">Parse Query</button>
                 </div>
 
                 <div class="bom-tab-content active" id="sql-tab">
@@ -56,7 +60,7 @@
 
             <div id="bulk-database-container" class="bulk-container" style="display: none;">
                 <div class="bulk-upload-zone" id="bulk-upload-zone">
-                    <div class="bulk-upload-title">Drop .sql file or click to browse</div>
+                    <div class="bulk-upload-title">Drop .sql file here or select file</div>
                     <input type="file" id="bulk-file-input" accept=".sql" style="display: none;">
                 </div>
 
@@ -71,13 +75,13 @@
                     <span class="stat-item"><strong id="stat-tables">0</strong> Tables</span>
                     <span class="stat-item"><strong id="stat-ctes">0</strong> CTEs</span>
                     <span class="stat-item"><strong id="stat-joins">0</strong> Joins</span>
-                    <span class="stat-item"><strong id="stat-cols">0</strong> Cols</span>
+                    <span class="stat-item"><strong id="stat-cols">0</strong> Columns</span>
                 </div>
                 <div class="status-message" id="status-bar"></div>
             </footer>
         </section>
 
-        <div class="panel-splitter" id="splitter-left" title="Drag to resize"></div>
+        <div class="panel-splitter" id="splitter-left" title="Drag to resize panel"></div>
 
         <!-- CENTER PANEL: SVG Lineage Canvas -->
         <section class="panel center-panel">
@@ -86,8 +90,9 @@
                     <button type="button" class="toolbar-btn toggle-btn" id="btn-toggle-spotlight" title="Highlight connected lineage on hover">Spotlight</button>
                     <button type="button" class="toolbar-btn toggle-btn active" id="btn-toggle-cte-joins" title="Toggle CTE join edges">CTE Joins</button>
                     <button type="button" class="toolbar-btn toggle-btn active" id="btn-toggle-final-joins" title="Toggle final query join edges">Output Joins</button>
-                    <label class="toolbar-checkbox" title="Show all columns without 12-row truncation">
-                        <input type="checkbox" id="chk-show-all-cols"> All Columns
+                    <label class="toolbar-choice-check" title="Show all columns without 12-row truncation">
+                        <input type="checkbox" id="chk-show-all-cols">
+                        <span>All Columns</span>
                     </label>
                     <button type="button" class="toolbar-btn btn-unhide" id="btn-reset-hidden" style="display: none;" title="Restore hidden nodes">
                         Unhide (<span id="hidden-count">0</span>)
@@ -96,9 +101,12 @@
                 <div class="toolbar-group">
                     <button type="button" class="toolbar-btn" id="btn-fit-view" title="Reset zoom and pan">Reset View</button>
                     <span class="toolbar-sep"></span>
-                    <button type="button" class="toolbar-btn" id="btn-open-table-sources" title="Table usage and column summary">Tables</button>
-                    <button type="button" class="toolbar-btn" id="btn-open-optimize-modal" title="Audit unused CTE columns and redundant joins">Audit</button>
-                    <button type="button" class="toolbar-btn" id="btn-open-legend-modal" title="Legend and controls">Legend</button>
+                    <button type="button" class="toolbar-btn" id="btn-open-table-sources" title="Table usage and column summary">Table Sources</button>
+                    <button type="button" class="toolbar-btn btn-audit-trigger" id="btn-open-optimize-modal" title="Run SQL optimization and anti-pattern audit">
+                        <span>Query Audit</span>
+                        <span class="audit-count-pill" id="audit-toolbar-badge">0</span>
+                    </button>
+                    <button type="button" class="toolbar-btn" id="btn-open-legend-modal" title="Diagram legend and controls">Legend</button>
                     <span class="toolbar-sep"></span>
                     <button type="button" class="toolbar-btn" id="btn-export-svg" title="Download SVG">SVG</button>
                     <button type="button" class="toolbar-btn" id="btn-export-png" title="Download PNG">PNG</button>
@@ -109,21 +117,21 @@
             <div class="canvas-container">
                 <div id="cy-canvas"></div>
                 <div class="canvas-empty-state" id="canvas-empty-state">
-                    <p>Enter a SQL query and click <strong>Parse</strong>.</p>
+                    <p>Enter a SQL query and select <strong>Parse Query</strong>.</p>
                 </div>
             </div>
         </section>
 
-        <div class="panel-splitter" id="splitter-right" title="Drag to resize"></div>
+        <div class="panel-splitter" id="splitter-right" title="Drag to resize panel"></div>
 
         <!-- RIGHT PANEL: Inspector -->
         <section class="panel right-panel" id="inspector-panel">
             <div class="panel-header">
-                <h2>Inspector</h2>
+                <h2>Element Inspector</h2>
             </div>
             <div class="inspector-content" id="inspector-content">
                 <div class="inspector-placeholder">
-                    Select a node or edge to inspect columns, joins, and lineage.
+                    Select a table, CTE, or edge on the diagram to inspect columns, joins, lineage, and audit findings.
                 </div>
             </div>
         </section>
@@ -152,31 +160,31 @@
 
     <!-- Legend Modal -->
     <div class="bom-modal-overlay" id="legend-modal" style="display: none;">
-        <div class="bom-modal" style="max-width: 600px;">
+        <div class="bom-modal" style="max-width: 640px;">
             <div class="bom-modal-header">
                 <h3>Legend &amp; Controls</h3>
                 <button type="button" class="bom-modal-close" id="btn-close-legend-modal" title="Close">&times;</button>
             </div>
             <div class="bom-modal-body legend-modal-body">
-                <h4>Nodes</h4>
+                <h4>Node Types</h4>
                 <div class="legend-grid">
                     <div class="legend-card"><strong style="color: #003366;">[TABLE]</strong><span>Base source table</span></div>
                     <div class="legend-card"><strong style="color: #006644;">[CTE]</strong><span>WITH query block</span></div>
-                    <div class="legend-card"><strong style="color: #8B5CF6;">[TEMP]</strong><span>SELECT INTO temp table</span></div>
-                    <div class="legend-card"><strong style="color: #CC4400;">[OUTPUT]</strong><span>Final SELECT result</span></div>
+                    <div class="legend-card"><strong style="color: #6D28D9;">[TEMP]</strong><span>Temp table</span></div>
+                    <div class="legend-card"><strong style="color: #B43E00;">[OUTPUT]</strong><span>Final SELECT result</span></div>
                 </div>
 
                 <h4>Edges &amp; Labels</h4>
                 <ul>
-                    <li><strong>Solid line:</strong> Join condition between entities.</li>
-                    <li><strong>Dashed line:</strong> Column-to-column or table-to-block data flow.</li>
-                    <li><strong><code>alias (&larr; src)</code>:</strong> Column renamed via <code>AS</code>.</li>
+                    <li><strong>Solid line:</strong> Join relationship between tables or CTEs.</li>
+                    <li><strong>Dashed line:</strong> Column-level or table-level data flow.</li>
+                    <li><strong><code>alias (&larr; src)</code>:</strong> Column renamed via <code>AS</code> or <code>=</code>.</li>
                 </ul>
 
                 <h4>Controls</h4>
                 <ul>
-                    <li><strong>Drag node:</strong> Reposition table or CTE on canvas.</li>
-                    <li><strong>Scroll / drag background:</strong> Zoom and pan canvas.</li>
+                    <li><strong>Drag node:</strong> Reposition table or CTE on the canvas.</li>
+                    <li><strong>Scroll / drag background:</strong> Zoom and pan viewport.</li>
                     <li><strong>Right-click node:</strong> Hide node (use <em>Unhide</em> in toolbar to restore).</li>
                     <li><strong>Double-click table:</strong> Attach or edit <code>CREATE TABLE</code> DDL.</li>
                     <li><strong>Ctrl+Enter:</strong> Parse query from SQL or DDL editor.</li>
@@ -190,44 +198,53 @@
 
     <!-- Query Audit & Optimization Modal -->
     <div class="bom-modal-overlay" id="optimize-modal" style="display: none;">
-        <div class="bom-modal" style="width: 820px;">
+        <div class="bom-modal" style="width: 980px;">
             <div class="bom-modal-header">
-                <h3>Query Audit</h3>
+                <h3>SQL Query Audit &amp; Optimisation</h3>
                 <button type="button" class="bom-modal-close" id="btn-close-optimize-modal" title="Close">&times;</button>
             </div>
-            <div class="bom-modal-body" style="max-height: 75vh; overflow-y: auto;">
-                <div class="opt-tier-grid">
-                    <div class="opt-tier-card active" id="card-tier-1" data-tier="1">
-                        <div class="opt-tier-title">
-                            <span>Tier 1: Unused CTE Columns</span>
-                            <span class="opt-badge active-badge" id="badge-tier-1">0</span>
-                        </div>
-                        <div class="opt-tier-desc">Comments out CTE columns not referenced downstream.</div>
-                    </div>
-
-                    <div class="opt-tier-card" id="card-tier-2" data-tier="2">
-                        <div class="opt-tier-title">
-                            <span>Tier 2: Duplicate Scans</span>
-                            <span class="opt-badge" id="badge-tier-2">0</span>
-                        </div>
-                        <div class="opt-tier-desc">Flags repeated base table scans and unused joins.</div>
-                    </div>
-
-                    <div class="opt-tier-card" id="card-tier-3" data-tier="3">
-                        <div class="opt-tier-title">
-                            <span>Tier 3: Diamond Joins</span>
-                            <span class="opt-badge" id="badge-tier-3">0</span>
-                        </div>
-                        <div class="opt-tier-desc">Flags final joins to base tables already joined upstream.</div>
-                    </div>
+            <div class="bom-modal-body" style="max-height: 78vh; overflow-y: auto;">
+                <div class="audit-cat-bar" role="tablist" aria-label="Audit categories">
+                    <button type="button" class="audit-cat-btn active" data-audit-cat="all">
+                        <span>All Findings</span>
+                        <span class="opt-badge active-badge" id="badge-cat-all">0</span>
+                    </button>
+                    <button type="button" class="audit-cat-btn" data-audit-cat="cte">
+                        <span>CTE &amp; Columns</span>
+                        <span class="opt-badge" id="badge-cat-cte">0</span>
+                    </button>
+                    <button type="button" class="audit-cat-btn" data-audit-cat="scans">
+                        <span>Duplicate Scans &amp; Joins</span>
+                        <span class="opt-badge" id="badge-cat-scans">0</span>
+                    </button>
+                    <button type="button" class="audit-cat-btn" data-audit-cat="diamond">
+                        <span>Diamond &amp; Grain</span>
+                        <span class="opt-badge" id="badge-cat-diamond">0</span>
+                    </button>
+                    <button type="button" class="audit-cat-btn" data-audit-cat="sarg">
+                        <span>SARGability</span>
+                        <span class="opt-badge" id="badge-cat-sarg">0</span>
+                    </button>
+                    <button type="button" class="audit-cat-btn" data-audit-cat="semantics">
+                        <span>SQL &amp; Schema</span>
+                        <span class="opt-badge" id="badge-cat-semantics">0</span>
+                    </button>
                 </div>
+
+                <div class="audit-findings-panel" id="audit-findings-list"></div>
 
                 <div class="modal-subheader">
-                    <strong id="opt-query-header-text">Tier 1: Unused CTE Columns</strong>
-                    <button type="button" class="toolbar-btn" id="btn-copy-opt-query">Copy</button>
+                    <strong id="opt-query-header-text">Refactored &amp; Annotated SQL (All Findings)</strong>
+                    <div class="modal-subheader-actions">
+                        <label class="toolbar-choice-check" title="Comment out unreferenced CTEs and unused CTE columns while keeping valid SQL syntax">
+                            <input type="checkbox" id="chk-auto-prune-cte" checked>
+                            <span>Prune unused CTEs &amp; columns</span>
+                        </label>
+                        <button type="button" class="toolbar-btn" id="btn-copy-opt-query">Copy SQL</button>
+                    </div>
                 </div>
 
-                <textarea class="code-textarea modal-textarea" id="opt-query-output" readonly spellcheck="false" style="height: 340px;"></textarea>
+                <textarea class="code-textarea modal-textarea" id="opt-query-output" readonly spellcheck="false" style="height: 270px;"></textarea>
             </div>
             <div class="bom-modal-footer">
                 <button type="button" class="toolbar-btn" id="btn-cancel-optimize-modal">Close</button>
@@ -238,7 +255,7 @@
 
     <!-- Table Sources / Bulk Reports Modal -->
     <div class="bom-modal-overlay" id="table-sources-modal" style="display: none;">
-        <div class="bom-modal" style="width: 900px;">
+        <div class="bom-modal" style="width: 920px;">
             <div class="bom-modal-header">
                 <h3 id="table-sources-header-text">Table Sources</h3>
                 <button type="button" class="bom-modal-close" id="btn-close-table-sources" title="Close">&times;</button>
@@ -258,7 +275,7 @@
 
     <!-- Mermaid Export Modal -->
     <div class="bom-modal-overlay" id="mermaid-modal" style="display: none;">
-        <div class="bom-modal" style="max-width: 760px; width: 90%;">
+        <div class="bom-modal" style="max-width: 780px; width: 92%;">
             <div class="bom-modal-header">
                 <h3>Mermaid Export</h3>
                 <button type="button" class="bom-modal-close" id="btn-close-mermaid-modal" title="Close">&times;</button>
@@ -274,6 +291,7 @@
     </div>
 
     <script src="parser.js"></script>
+    <script src="audit.js"></script>
     <script src="presets.js"></script>
     <script src="app.js"></script>
     <script>

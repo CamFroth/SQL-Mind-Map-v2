@@ -1,5 +1,7 @@
 let currentBulkRegistry = null;
 let currentParsedData = null;
+let currentAuditResult = null;
+let currentDDLSchemas = {};
 let currentEngine = 'svg';
 
 // Canvas Pan & Zoom & Drag State
@@ -880,7 +882,7 @@ function renderNativeSVGCanvas(parsedData, keepExistingPositions = false) {
 
         let currentY = 40;
         const showAllCols = document.getElementById('chk-show-all-cols') && document.getElementById('chk-show-all-cols').checked;
-        
+
         nodes.forEach(key => {
             const entity = parsedData.tables[key];
             const colList = entity.columns || [];
@@ -1105,12 +1107,12 @@ function renderNativeSVGCanvas(parsedData, keepExistingPositions = false) {
         if (tgtEntity && tgtEntity.columns) {
             tgtEntity.columns.forEach(tgtCol => {
                 const matchesSource = (tgtCol.srcTables && tgtCol.srcTables.includes(f.source)) || (tgtCol.srcTable === f.source);
-                
+
                 if (tgtCol.sourceCols && tgtCol.sourceCols.length > 0) {
                     tgtCol.sourceCols.forEach(sc => {
                         let scTbl = sc.srcTable || (sc.tblPrefix ? (tgtAliasMap[sc.tblPrefix.toLowerCase()] || sc.tblPrefix.toLowerCase()) : null);
                         if (!scTbl && parsedData.tables[f.source] && parsedData.tables[f.source].columns.some(c => c.name.toLowerCase() === sc.srcCol.toLowerCase())) {
-                            scTbl = f.source; 
+                            scTbl = f.source;
                         }
                         if (scTbl === f.source || (!scTbl && matchesSource)) {
                             colPairs.push({ srcCol: sc.srcCol, tgtCol: tgtCol.name });
@@ -1200,7 +1202,7 @@ function renderNativeSVGCanvas(parsedData, keepExistingPositions = false) {
 
         // If this source table provides no columns but IS involved in a join within this query block, 
         // suppress the fallback generic data arrow because the Join arrow already represents its relationship (e.g. as a filter)
-        const hasJoin = parsedData.joins && parsedData.joins.some(j => 
+        const hasJoin = parsedData.joins && parsedData.joins.some(j =>
             (j.source === f.source || j.target === f.source) && j.blockOwner === f.target
         );
 
@@ -1318,7 +1320,7 @@ function renderNativeSVGCanvas(parsedData, keepExistingPositions = false) {
         const showAllCols = document.getElementById('chk-show-all-cols') && document.getElementById('chk-show-all-cols').checked;
         const colLimit = showAllCols ? (entity.columns ? entity.columns.length : 0) : 12;
         const cols = entity.columns ? entity.columns.slice(0, colLimit) : [];
-        
+
         cols.forEach((col, i) => {
             const rowY = pos.y + 48 + i * 20;
             const colText = document.createElementNS(svgNS, 'text');
@@ -1546,7 +1548,7 @@ function getUltimateColumnSources(entityKey, colName, parsedData, visited = new 
                 const tablesToTrace = (colDef.srcTables && colDef.srcTables.length > 0) ?
                     colDef.srcTables :
                     (colDef.srcTable ? [colDef.srcTable] : []);
-                
+
                 if (tablesToTrace.length > 0) {
                     tablesToTrace.forEach(upTbl => {
                         if (parsedData.tables[upTbl]) {
@@ -1596,11 +1598,30 @@ function populateNodeInspector(entity, nodeId) {
                 <div class="inspector-meta">${typeBadge} &middot; ${colCount} column${colCount === 1 ? '' : 's'}</div>
             </div>
             <div class="inspector-color-controls">
-                <input type="color" id="inspector-color-picker" value="${getEntityColor(nodeId, currentParsedData)}" title="Node and lineage color" style="width: 26px; height: 24px; padding: 0; border: 1px solid #CBD5E1; border-radius: 3px; cursor: pointer;">
-                <button id="btn-reset-entity-color" class="toolbar-btn" style="padding: 2px 6px; font-size: 11px;" title="Reset color">Reset</button>
+                <input type="color" id="inspector-color-picker" value="${getEntityColor(nodeId, currentParsedData)}" title="Node and lineage color" style="width: 32px; height: 32px; padding: 2px; border: 1.5px solid #001F43; border-radius: 4px; cursor: pointer; background: #FFFFFF;">
+                <button type="button" id="btn-reset-entity-color" class="toolbar-btn toolbar-btn-compact" title="Reset color">Reset</button>
             </div>
         </div>
     `;
+
+    const nodeAuditFindings = (currentAuditResult && currentAuditResult.byEntity && currentAuditResult.byEntity[nodeId]) ?
+        currentAuditResult.byEntity[nodeId] :
+        [];
+    if (nodeAuditFindings.length > 0) {
+        html += `<div class="inspector-section-title">Audit Findings (${nodeAuditFindings.length})</div>`;
+        nodeAuditFindings.forEach(f => {
+            html += `
+                <div class="inspector-audit-item sev-${escapeHTML(f.severity)}">
+                    <div class="inspector-audit-rule">
+                        <span class="sev-pill sev-${escapeHTML(f.severity)}">${escapeHTML(f.severity)}</span>
+                        <span>${escapeHTML(f.rule)}</span>
+                        <span style="margin-left: auto; color: #546070; font-family: var(--font-mono); font-size: 11px;">L${f.line || 1}</span>
+                    </div>
+                    <div class="inspector-audit-msg">${escapeHTML(f.message)}</div>
+                </div>
+            `;
+        });
+    }
 
     html += `<div class="inspector-section-title">Columns</div>`;
     if (entity.columns && entity.columns.length > 0) {
@@ -1921,7 +1942,7 @@ document.addEventListener('DOMContentLoaded', () => {
         tab.addEventListener('click', () => {
             tabs.forEach(t => t.classList.remove('active'));
             document.querySelectorAll('.bom-tab-content').forEach(c => c.classList.remove('active'));
-            
+
             tab.classList.add('active');
             const targetId = tab.getAttribute('data-tab');
             const targetEl = document.getElementById(targetId);
@@ -1949,6 +1970,18 @@ document.addEventListener('DOMContentLoaded', () => {
         });
     }
 
+    function updateAuditToolbarBadge(auditRes) {
+        const badgeEl = document.getElementById('audit-toolbar-badge');
+        if (!badgeEl) return;
+        const total = (auditRes && auditRes.findings) ? auditRes.findings.length : 0;
+        badgeEl.textContent = String(total);
+        if (total > 0) {
+            badgeEl.classList.add('has-issues');
+        } else {
+            badgeEl.classList.remove('has-issues');
+        }
+    }
+
     function runEngineSafe() {
         try {
             setStatus('');
@@ -1961,6 +1994,11 @@ document.addEventListener('DOMContentLoaded', () => {
 
             const ddlSchemas = SQLMindMapParser.parseDDL(ddlText);
             const parsedData = SQLMindMapParser.parseSQL(sqlText, ddlSchemas);
+            currentDDLSchemas = ddlSchemas;
+            currentAuditResult = window.SQLMindMapAudit ?
+                window.SQLMindMapAudit.auditSQL(sqlText, parsedData, ddlSchemas) :
+                null;
+            updateAuditToolbarBadge(currentAuditResult);
 
             renderMindMap(parsedData, false);
         } catch (err) {
@@ -2017,23 +2055,23 @@ document.addEventListener('DOMContentLoaded', () => {
     // ============================================================================
     function generateMermaid(parsedData) {
         if (!parsedData || !parsedData.tables) return '';
-        
+
         let md = 'flowchart LR\n';
-        
+
         md += '    classDef sourceTable fill:#F8FAFC,stroke:#CBD5E1,stroke-width:1px,color:#003366;\n';
         md += '    classDef cteNode fill:#F0FDF4,stroke:#BBF7D0,stroke-width:1px,color:#166534;\n';
         md += '    classDef tempTable fill:#FDF4FF,stroke:#F0ABFC,stroke-width:1px,color:#86198F;\n';
         md += '    classDef outputQuery fill:#FFF7ED,stroke:#FED7AA,stroke-width:2px,color:#9A3412;\n\n';
 
         const safeId = (name) => name.replace(/[^a-zA-Z0-9]/g, '_');
-        
+
         Object.keys(parsedData.tables).forEach(key => {
             const t = parsedData.tables[key];
             const id = safeId(key);
             let shapeL = '(', shapeR = ')';
             let className = 'sourceTable';
             let label = t.name;
-            
+
             if (t.type === 'cte') {
                 className = 'cteNode';
             } else if (t.type === 'temp_table') {
@@ -2045,10 +2083,10 @@ document.addEventListener('DOMContentLoaded', () => {
             } else {
                 shapeL = '['; shapeR = ']';
             }
-            
+
             md += `    ${id}${shapeL}"${label}"${shapeR}:::${className}\n`;
         });
-        
+
         md += '\n';
 
         if (parsedData.flows) {
@@ -2253,6 +2291,9 @@ document.addEventListener('DOMContentLoaded', () => {
         hiddenNodeKeys.clear();
         updateHiddenNodesUI();
         currentParsedData = null;
+        currentAuditResult = null;
+        currentDDLSchemas = {};
+        updateAuditToolbarBadge(null);
         const cyContainer = document.getElementById('cy-canvas');
         if (cyContainer) cyContainer.innerHTML = '';
         const emptyState = document.getElementById('canvas-empty-state');
@@ -2312,383 +2353,160 @@ document.addEventListener('DOMContentLoaded', () => {
     }
 
     // ============================================================================
-    // AUTOMATED OPTIMIZATION ENGINE & MODAL CONTROLS
+    // QUERY AUDIT & OPTIMISATION MODAL CONTROLS
     // ============================================================================
-    const SQLMindMapOptimizer = {
-        optimize(sqlText, parsedData, tier) {
-            if (!sqlText || !parsedData) return { query: sqlText || '', changes: 0 };
-
-            let lines = sqlText.split('\n');
-            let changesCount = 0;
-
-            if (tier === 1) {
-                // Tier 1: Column Pruning — Dynamically detect CTE columns never referenced downstream
-                // Build a set of all columns actually consumed downstream from each CTE
-                const consumedFromCTE = {}; // cteName -> Set of column names consumed downstream
-                Object.keys(parsedData.tables).forEach(tKey => { consumedFromCTE[tKey] = new Set(); });
-
-                // Check downstream entities' columns for srcCol/srcTable references back to each CTE
-                Object.entries(parsedData.tables).forEach(([entityKey, entity]) => {
-                    if (!entity.columns) return;
-                    entity.columns.forEach(col => {
-                        // Check srcTable (direct reference)
-                        if (col.srcTable && consumedFromCTE[col.srcTable] && col.srcCol) {
-                            consumedFromCTE[col.srcTable].add(col.srcCol.toLowerCase());
-                        }
-                        // Check srcTables array (multiple sources, e.g. UNION)
-                        if (col.srcTables && col.srcTables.length > 0 && col.srcCol) {
-                            col.srcTables.forEach(st => {
-                                if (consumedFromCTE[st]) {
-                                    consumedFromCTE[st].add(col.srcCol.toLowerCase());
-                                }
-                            });
-                        }
-                        // Check unionSources
-                        const entAliasMap = entity.aliasMap || parsedData.aliasMap;
-                        if (col.unionSources && col.unionSources.length > 0) {
-                            col.unionSources.forEach(us => {
-                                const mapped = us.srcTable || (us.tblPrefix ? (entAliasMap[us.tblPrefix.toLowerCase()] || us.tblPrefix.toLowerCase()) : null);
-                                if (mapped && consumedFromCTE[mapped] && us.srcCol) {
-                                    consumedFromCTE[mapped].add(us.srcCol.toLowerCase());
-                                }
-                            });
-                        }
-                    });
-                });
-
-                // Also check join conditions for column references
-                parsedData.joins.forEach(j => {
-                    const joinAliasMap = (j.blockOwner && parsedData.tables[j.blockOwner] && parsedData.tables[j.blockOwner].aliasMap) || parsedData.aliasMap;
-                    const condPairs = SQLMindMapParser.parseJoinConditionPairs ? SQLMindMapParser.parseJoinConditionPairs(j.condition) : [];
-                    condPairs.forEach(cp => {
-                        const t1 = joinAliasMap[cp.leftAlias] || cp.leftAlias;
-                        const t2 = joinAliasMap[cp.rightAlias] || cp.rightAlias;
-                        if (consumedFromCTE[t1]) consumedFromCTE[t1].add(cp.leftCol);
-                        if (consumedFromCTE[t2]) consumedFromCTE[t2].add(cp.rightCol);
-                    });
-                });
-
-                // Identify CTE columns that are never consumed
-                const unusedCols = new Set();
-                Object.entries(parsedData.tables).forEach(([tKey, tbl]) => {
-                    if (tbl.type === 'cte' && tbl.columns) {
-                        tbl.columns.forEach(col => {
-                            const colLower = col.name.toLowerCase();
-                            if (!consumedFromCTE[tKey] || !consumedFromCTE[tKey].has(colLower)) {
-                                unusedCols.add(`${tKey}.${colLower}`);
-                            }
-                        });
-                    }
-                });
-
-                if (unusedCols.size > 0) {
-                    let currentCte = null;
-                    for (let i = 0; i < lines.length; i++) {
-                        const line = lines[i];
-                        const trimmed = line.trim();
-                        if (trimmed.startsWith('--') || trimmed.startsWith('/*')) continue;
-
-                        const cteMatch = trimmed.match(/^([a-zA-Z0-9_]+)\s+AS\s*\(/i);
-                        if (cteMatch) {
-                            currentCte = cteMatch[1].toLowerCase();
-                        }
-
-                        if (currentCte && parsedData.tables[currentCte] && parsedData.tables[currentCte].type === 'cte') {
-                            for (const col of parsedData.tables[currentCte].columns) {
-                                if (unusedCols.has(`${currentCte}.${col.name.toLowerCase()}`)) {
-                                    const regex = new RegExp(`(^|[,\\s])(?:[a-zA-Z0-9_]+\\.)?${col.name}\\b(?:\\s+AS\\s+[a-zA-Z0-9_]+)?(?:\\s*,)?$`, 'i');
-                                    if (regex.test(trimmed) && !trimmed.includes('SELECT ') && !trimmed.includes('[TIER 1:')) {
-                                        lines[i] = `-- ${line} -- [TIER 1: Unused column '${col.name}']`;
-                                        changesCount++;
-                                    }
-                                }
-                            }
-                        }
-                        if (trimmed.startsWith(')') && (trimmed === '),' || trimmed === ')' || trimmed.startsWith(') SELECT'))) {
-                            currentCte = null;
-                        }
-                    }
-
-                    // Clean up trailing commas before FROM if last column was commented out
-                    for (let i = 1; i < lines.length; i++) {
-                        if (lines[i].trim().toUpperCase().startsWith('FROM ')) {
-                            let j = i - 1;
-                            while (j >= 0 && (lines[j].trim().startsWith('--') || lines[j].trim() === '')) {
-                                j--;
-                            }
-                            if (j >= 0 && lines[j].trim().endsWith(',')) {
-                                lines[j] = lines[j].replace(/,\s*$/, '');
-                            }
-                        }
-                    }
-                }
-            } else if (tier === 2) {
-                // Tier 2: Dynamic Scan Consolidation — Detect duplicate base table scans across CTEs
-                // Build map: base table -> list of CTE blocks that scan it directly
-                const baseTableScanners = {}; // baseTable -> [{ cte, alias }]
-                Object.entries(parsedData.tables).forEach(([tKey, tbl]) => {
-                    if (tbl.type !== 'cte') return;
-                    const deps = parsedData.flows.filter(f => f.target === tKey).map(f => f.source);
-                    deps.forEach(dep => {
-                        const depEntity = parsedData.tables[dep];
-                        if (depEntity && depEntity.type === 'table') {
-                            if (!baseTableScanners[dep]) baseTableScanners[dep] = [];
-                            baseTableScanners[dep].push({ cte: tKey });
-                        }
-                    });
-                });
-
-                // Check final output for base tables scanned directly there too
-                const finalDeps = parsedData.flows.filter(f => f.target === 'main_query_output').map(f => f.source);
-                finalDeps.forEach(dep => {
-                    const depEntity = parsedData.tables[dep];
-                    if (depEntity && depEntity.type === 'table') {
-                        if (!baseTableScanners[dep]) baseTableScanners[dep] = [];
-                        baseTableScanners[dep].push({ cte: 'main_query_output' });
-                    }
-                });
-
-                // Flag duplicate scans on the SQL lines where FROM/JOIN references the redundant base table
-                const duplicateScans = {};
-                Object.entries(baseTableScanners).forEach(([baseTbl, scanners]) => {
-                    if (scanners.length > 1) {
-                        duplicateScans[baseTbl] = scanners;
-                    }
-                });
-
-                // Also detect redundant joins: a CTE joins a base table only to retrieve columns already available
-                const redundantJoins = [];
-                parsedData.joins.forEach(j => {
-                    if (j.blockOwner && j.blockOwner !== 'main_query_output') {
-                        const ownerCTE = parsedData.tables[j.blockOwner];
-                        if (ownerCTE && ownerCTE.type === 'cte') {
-                            const joinedTable = parsedData.tables[j.target] || parsedData.tables[j.source];
-                            const joinedKey = parsedData.tables[j.target] ? j.target : j.source;
-                            if (joinedTable && joinedTable.type === 'table') {
-                                // Check if any CTE output column actually comes from the joined table
-                                const usesJoinedTableCols = (ownerCTE.columns || []).some(col => {
-                                    return (col.srcTable === joinedKey) ||
-                                           (col.srcTables && col.srcTables.includes(joinedKey));
-                                });
-                                if (!usesJoinedTableCols) {
-                                    redundantJoins.push({
-                                        joinedTable: joinedKey,
-                                        ownerCTE: j.blockOwner,
-                                        condition: j.condition,
-                                        joinType: j.joinType
-                                    });
-                                }
-                            }
-                        }
-                    }
-                });
-
-                // Annotate SQL lines for duplicate scans
-                Object.entries(duplicateScans).forEach(([baseTbl, scanners]) => {
-                    const scannerNames = scanners.map(s => s.cte === 'main_query_output' ? 'Final Query' : s.cte).join(', ');
-                    for (let i = 0; i < lines.length; i++) {
-                        const trimmed = lines[i].trim();
-                        if (trimmed.startsWith('--') || trimmed.includes('[TIER 2:')) continue;
-                        const fromJoinPattern = new RegExp(`\\b(?:FROM|JOIN)\\s+(?:[\\w.]*\\.)?${baseTbl}\\b`, 'i');
-                        if (fromJoinPattern.test(trimmed)) {
-                            lines[i] = `${lines[i]} -- [TIER 2: '${baseTbl}' scanned in ${scanners.length} blocks (${scannerNames})]`;
-                            changesCount++;
-                        }
-                    }
-                });
-
-                // Annotate SQL lines for redundant joins
-                redundantJoins.forEach(rj => {
-                    for (let i = 0; i < lines.length; i++) {
-                        const trimmed = lines[i].trim();
-                        if (trimmed.startsWith('--') || trimmed.includes('[TIER 2:')) continue;
-                        const joinPattern = new RegExp(`\\bJOIN\\s+(?:[\\w.]*\\.)?${rj.joinedTable}\\b`, 'i');
-                        if (joinPattern.test(trimmed)) {
-                            let inCorrectBlock = false;
-                            for (let k = i - 1; k >= 0; k--) {
-                                const prev = lines[k].trim();
-                                const blockMatch = prev.match(/^([a-zA-Z0-9_]+)\s+AS\s*\(/i);
-                                if (blockMatch && blockMatch[1].toLowerCase() === rj.ownerCTE) {
-                                    inCorrectBlock = true;
-                                    break;
-                                }
-                                if (prev.startsWith(')') && (prev === '),' || prev === ')')) break;
-                            }
-                            if (inCorrectBlock) {
-                                lines[i] = `${lines[i]} -- [TIER 2: Join to '${rj.joinedTable}' in '${rj.ownerCTE}' produces no output columns]`;
-                                changesCount++;
-                            }
-                        }
-                    }
-                });
-
-                if (changesCount === 0) {
-                    lines.unshift('-- [TIER 2: No duplicate base table scans detected]');
-                }
-            } else if (tier === 3) {
-                // Tier 3: Dynamic Diamond/Loop Join Detection
-                // Check if any base table joined in the final output is already transitively reachable through upstream CTEs
-
-                // Build transitive reachability: for each CTE/output, what base tables are already available upstream?
-                const getTransitiveBaseTables = (entityKey, visited = new Set()) => {
-                    if (visited.has(entityKey)) return new Set();
-                    visited.add(entityKey);
-
-                    const entity = parsedData.tables[entityKey];
-                    if (!entity) return new Set();
-                    if (entity.type === 'table') return new Set([entityKey]);
-
-                    const baseTables = new Set();
-                    const upstreamKeys = parsedData.flows.filter(f => f.target === entityKey).map(f => f.source);
-                    upstreamKeys.forEach(upKey => {
-                        const upBases = getTransitiveBaseTables(upKey, new Set(visited));
-                        upBases.forEach(b => baseTables.add(b));
-                    });
-                    return baseTables;
-                };
-
-                // Get all base tables already reachable through CTEs joined in final query
-                const upstreamBaseTables = new Set();
-                const finalUpstream = parsedData.flows
-                    .filter(f => f.target === 'main_query_output')
-                    .map(f => f.source)
-                    .filter(s => parsedData.tables[s] && parsedData.tables[s].type === 'cte');
-
-                finalUpstream.forEach(cteKey => {
-                    const bases = getTransitiveBaseTables(cteKey);
-                    bases.forEach(b => upstreamBaseTables.add(b));
-                });
-
-                // Check if final output directly joins any base table already in upstream
-                const finalDirectBaseTables = parsedData.flows
-                    .filter(f => f.target === 'main_query_output')
-                    .map(f => f.source)
-                    .filter(s => parsedData.tables[s] && parsedData.tables[s].type === 'table');
-
-                const diamondTables = finalDirectBaseTables.filter(bt => upstreamBaseTables.has(bt));
-
-                // Also check joins where blockOwner is main_query_output and both source/target are already reachable
-                const finalJoinDiamonds = [];
-                parsedData.joins
-                    .filter(j => j.blockOwner === 'main_query_output')
-                    .forEach(j => {
-                        const srcEntity = parsedData.tables[j.source];
-                        const tgtEntity = parsedData.tables[j.target];
-                        if (srcEntity && srcEntity.type === 'table' && upstreamBaseTables.has(j.source)) {
-                            finalJoinDiamonds.push({ table: j.source, joinType: j.joinType, condition: j.condition });
-                        }
-                        if (tgtEntity && tgtEntity.type === 'table' && upstreamBaseTables.has(j.target)) {
-                            finalJoinDiamonds.push({ table: j.target, joinType: j.joinType, condition: j.condition });
-                        }
-                    });
-
-                // Annotate SQL lines
-                const flaggedDiamonds = new Set();
-                [...diamondTables.map(t => ({ table: t })), ...finalJoinDiamonds].forEach(d => {
-                    if (flaggedDiamonds.has(d.table)) return;
-                    const upstreamCTEs = finalUpstream.filter(cte => {
-                        const bases = getTransitiveBaseTables(cte);
-                        return bases.has(d.table);
-                    });
-                    const viaText = upstreamCTEs.length > 0 ? `already joined upstream via CTE(s): ${upstreamCTEs.join(', ')}` : 'already available upstream';
-
-                    for (let i = 0; i < lines.length; i++) {
-                        const trimmed = lines[i].trim();
-                        if (trimmed.startsWith('--') || trimmed.includes('[TIER 3:')) continue;
-                        const joinPattern = new RegExp(`\\bJOIN\\s+(?:[\\w.]*\\.)?${d.table}\\b`, 'i');
-                        if (joinPattern.test(trimmed)) {
-                            let inFinalBlock = true;
-                            for (let k = i - 1; k >= 0; k--) {
-                                const prev = lines[k].trim();
-                                if (prev.match(/^([a-zA-Z0-9_]+)\s+AS\s*\(/i)) {
-                                    inFinalBlock = false;
-                                    break;
-                                }
-                                if (prev === ')' || prev === '),') {
-                                    inFinalBlock = true;
-                                    break;
-                                }
-                            }
-                            if (inFinalBlock) {
-                                lines[i] = `${lines[i]} -- [TIER 3: Diamond join — '${d.table}' ${viaText}]`;
-                                changesCount++;
-                                flaggedDiamonds.add(d.table);
-                            }
-                        }
-                    }
-                });
-
-                if (changesCount === 0) {
-                    lines.unshift('-- [TIER 3: No diamond joins detected]');
-                }
-            }
-
-            return { query: lines.join('\n'), changes: changesCount };
-        }
-    };
-
     const optimizeModal = document.getElementById('optimize-modal');
     const btnOpenOptimize = document.getElementById('btn-open-optimize-modal');
     const btnCloseOptimize = document.getElementById('btn-close-optimize-modal');
     const btnCancelOptimize = document.getElementById('btn-cancel-optimize-modal');
     const btnCopyOptQuery = document.getElementById('btn-copy-opt-query');
     const btnApplyOptQuery = document.getElementById('btn-apply-opt-query');
-    let currentOptTier = 1;
-    let cachedOptQueries = { 1: '', 2: '', 3: '' };
+    const chkAutoPruneCte = document.getElementById('chk-auto-prune-cte');
+    let currentAuditCategory = 'all';
 
-    function updateOptModalView(tier) {
-        currentOptTier = tier;
-        document.querySelectorAll('.opt-tier-card').forEach(c => {
-            if (parseInt(c.getAttribute('data-tier')) === tier) {
-                c.classList.add('active');
-                const badge = c.querySelector('.opt-badge');
+    const AUDIT_CATEGORY_LABELS = {
+        all: 'All Findings',
+        cte: 'CTE & Unused Columns',
+        scans: 'Duplicate Scans & Redundant Joins',
+        diamond: 'Diamond Joins & Grain Re-Joins',
+        sarg: 'SARGability & Index Seek Blockers',
+        semantics: 'SQL Semantics & Schema Checks'
+    };
+
+    function focusTextareaLine(textarea, lineNum) {
+        if (!textarea || !lineNum || lineNum < 1) return;
+        const lines = textarea.value.split('\n');
+        let charStart = 0;
+        const targetIdx = Math.min(lines.length - 1, lineNum - 1);
+        for (let i = 0; i < targetIdx; i++) {
+            charStart += lines[i].length + 1;
+        }
+        const charEnd = charStart + (lines[targetIdx] ? lines[targetIdx].length : 0);
+        textarea.focus();
+        textarea.setSelectionRange(charStart, charEnd);
+        const lineHeight = 19;
+        textarea.scrollTop = Math.max(0, (targetIdx - 3) * lineHeight);
+    }
+
+    function renderAuditModal() {
+        const sqlEl = document.getElementById('sql-input');
+        const ddlEl = document.getElementById('ddl-input');
+        const sqlText = sqlEl ? sqlEl.value : '';
+        const ddlText = ddlEl ? ddlEl.value : '';
+
+        let ddlSchemas = currentDDLSchemas || {};
+        let parsedForAudit = currentParsedData;
+        if (!parsedForAudit || !parsedForAudit.tables || Object.keys(parsedForAudit.tables).length === 0) {
+            ddlSchemas = SQLMindMapParser.parseDDL(ddlText);
+            parsedForAudit = SQLMindMapParser.parseSQL(sqlText, ddlSchemas);
+        }
+
+        const auditRes = window.SQLMindMapAudit ?
+            window.SQLMindMapAudit.auditSQL(sqlText, parsedForAudit, ddlSchemas) :
+            { findings: [], byCategory: { cte: [], scans: [], diamond: [], sarg: [], semantics: [] }, unusedCteCols: new Set(), deadCtes: new Set(), blocks: {} };
+
+        currentAuditResult = auditRes;
+        updateAuditToolbarBadge(auditRes);
+
+        // Update category badges
+        const counts = {
+            all: auditRes.findings.length,
+            cte: auditRes.byCategory.cte.length,
+            scans: auditRes.byCategory.scans.length,
+            diamond: auditRes.byCategory.diamond.length,
+            sarg: auditRes.byCategory.sarg.length,
+            semantics: auditRes.byCategory.semantics.length
+        };
+
+        Object.keys(counts).forEach(cat => {
+            const badge = document.getElementById(`badge-cat-${cat}`);
+            if (badge) badge.textContent = String(counts[cat]);
+        });
+
+        document.querySelectorAll('.audit-cat-btn').forEach(btn => {
+            const cat = btn.getAttribute('data-audit-cat');
+            const badge = btn.querySelector('.opt-badge');
+            if (cat === currentAuditCategory) {
+                btn.classList.add('active');
                 if (badge) badge.classList.add('active-badge');
             } else {
-                c.classList.remove('active');
-                const badge = c.querySelector('.opt-badge');
+                btn.classList.remove('active');
                 if (badge) badge.classList.remove('active-badge');
             }
         });
 
+        // Render structured findings table
+        const findingsContainer = document.getElementById('audit-findings-list');
+        const activeFindings = currentAuditCategory === 'all' ?
+            auditRes.findings :
+            (auditRes.byCategory[currentAuditCategory] || []);
+
+        if (findingsContainer) {
+            if (!sqlText.trim()) {
+                findingsContainer.innerHTML = `<div class="audit-empty-banner" style="background: #F4F6F9; border-color: #CBD5E1; color: #546070;">Enter a SQL query in the editor to run diagnostics.</div>`;
+            } else if (activeFindings.length === 0) {
+                findingsContainer.innerHTML = `<div class="audit-empty-banner">No issues detected in ${escapeHTML(AUDIT_CATEGORY_LABELS[currentAuditCategory] || currentAuditCategory)}.</div>`;
+            } else {
+                let tblHtml = `
+                    <table class="audit-table">
+                        <thead>
+                            <tr>
+                                <th style="width: 84px;">Severity</th>
+                                <th style="width: 210px;">Rule</th>
+                                <th style="width: 140px;">Location</th>
+                                <th>Finding &amp; Recommendation</th>
+                            </tr>
+                        </thead>
+                        <tbody>
+                `;
+                activeFindings.forEach(f => {
+                    const locLabel = f.block === 'main_query_output' ? 'Final Query' : (f.block || 'Query');
+                    tblHtml += `
+                        <tr class="audit-finding-row" data-line="${f.line || 1}" title="Jump to line ${f.line || 1} in SQL output">
+                            <td><span class="sev-pill sev-${escapeHTML(f.severity)}">${escapeHTML(f.severity)}</span></td>
+                            <td style="font-weight: 700; color: #001F43;">${escapeHTML(f.rule)}</td>
+                            <td style="font-family: var(--font-mono); font-size: 12px; color: #3D4A5C;">
+                                ${escapeHTML(locLabel)}<br><span style="color: #546070;">Line ${f.line || 1}</span>
+                            </td>
+                            <td>
+                                <div>${escapeHTML(f.message)}</div>
+                                ${f.suggestion ? `<span class="audit-suggestion">${escapeHTML(f.suggestion)}</span>` : ''}
+                            </td>
+                        </tr>
+                    `;
+                });
+                tblHtml += `</tbody></table>`;
+                findingsContainer.innerHTML = tblHtml;
+
+                findingsContainer.querySelectorAll('.audit-finding-row').forEach(row => {
+                    row.addEventListener('click', () => {
+                        const ln = parseInt(row.getAttribute('data-line'), 10);
+                        const outputArea = document.getElementById('opt-query-output');
+                        focusTextareaLine(outputArea, ln);
+                    });
+                });
+            }
+        }
+
+        // Generate refactored / annotated SQL
+        const autoPrune = chkAutoPruneCte ? chkAutoPruneCte.checked : true;
+        const generated = window.SQLMindMapAudit ?
+            window.SQLMindMapAudit.generateAuditedSQL(sqlText, auditRes, currentAuditCategory, autoPrune) :
+            { query: sqlText, count: 0 };
+
         const headerText = document.getElementById('opt-query-header-text');
         const outputArea = document.getElementById('opt-query-output');
         if (headerText) {
-            headerText.textContent = `Tier ${tier}: ${tier === 1 ? 'Unused CTE Columns' : (tier === 2 ? 'Duplicate Scans' : 'Diamond Joins')}`;
+            headerText.textContent = `Refactored & Annotated SQL — ${AUDIT_CATEGORY_LABELS[currentAuditCategory] || 'Audit'} (${activeFindings.length})`;
         }
         if (outputArea) {
-            outputArea.value = cachedOptQueries[tier] || '';
+            outputArea.value = generated.query;
         }
     }
 
     if (btnOpenOptimize) {
         btnOpenOptimize.addEventListener('click', () => {
-            const sqlEl = document.getElementById('sql-input');
-            const ddlEl = document.getElementById('ddl-input');
-            const sqlText = sqlEl ? sqlEl.value : '';
-            const ddlText = ddlEl ? ddlEl.value : '';
-
-            let dataToOptimize = currentParsedData;
-            if (!dataToOptimize || !dataToOptimize.tables || Object.keys(dataToOptimize.tables).length === 0) {
-                const ddlSchemas = SQLMindMapParser.parseDDL(ddlText);
-                dataToOptimize = SQLMindMapParser.parseSQL(sqlText, ddlSchemas);
-            }
-
-            const res1 = SQLMindMapOptimizer.optimize(sqlText, dataToOptimize, 1);
-            const res2 = SQLMindMapOptimizer.optimize(sqlText, dataToOptimize, 2);
-            const res3 = SQLMindMapOptimizer.optimize(sqlText, dataToOptimize, 3);
-
-            cachedOptQueries[1] = res1.query;
-            cachedOptQueries[2] = res2.query;
-            cachedOptQueries[3] = res3.query;
-
-            const badge1 = document.getElementById('badge-tier-1');
-            const badge2 = document.getElementById('badge-tier-2');
-            const badge3 = document.getElementById('badge-tier-3');
-            if (badge1) badge1.textContent = String(res1.changes);
-            if (badge2) badge2.textContent = String(res2.changes);
-            if (badge3) badge3.textContent = String(res3.changes);
-
-            updateOptModalView(1);
+            renderAuditModal();
             if (optimizeModal) optimizeModal.style.display = 'flex';
         });
     }
@@ -2705,12 +2523,19 @@ document.addEventListener('DOMContentLoaded', () => {
         });
     }
 
-    document.querySelectorAll('.opt-tier-card').forEach(card => {
-        card.addEventListener('click', () => {
-            const t = parseInt(card.getAttribute('data-tier'), 10);
-            updateOptModalView(t);
+    document.querySelectorAll('.audit-cat-btn').forEach(btn => {
+        btn.addEventListener('click', () => {
+            const cat = btn.getAttribute('data-audit-cat') || 'all';
+            currentAuditCategory = cat;
+            renderAuditModal();
         });
     });
+
+    if (chkAutoPruneCte) {
+        chkAutoPruneCte.addEventListener('change', () => {
+            renderAuditModal();
+        });
+    }
 
     if (btnCopyOptQuery) {
         btnCopyOptQuery.addEventListener('click', () => {
