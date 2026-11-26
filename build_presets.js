@@ -1,29 +1,24 @@
 const fs = require('fs');
 const path = require('path');
 
+const PRESET_SCHEMAS = {};
 const PRESET_QUERIES = {
     "TPC-DS Benchmark": [],
     "Contoso Retail DW": []
 };
 
-// 1. TPC-DS Queries
-console.log("Loading TPC-DS schema...");
+// 1. TPC-DS Queries (store shared schema once in PRESET_SCHEMAS.tpcds)
 const tpcdsSchemaPath = path.join(__dirname, 'tpcds_temp', 'schema', 'tpcds.sql');
-let tpcdsDDL = "";
 if (fs.existsSync(tpcdsSchemaPath)) {
-    tpcdsDDL = fs.readFileSync(tpcdsSchemaPath, 'utf8');
-} else {
-    console.warn("tpcds.sql not found! Please ensure it exists.");
+    PRESET_SCHEMAS.tpcds = fs.readFileSync(tpcdsSchemaPath, 'utf8').trim();
 }
 
 const tpcdsQueriesDir = path.join(__dirname, 'tpcds_temp', 'queries');
 if (fs.existsSync(tpcdsQueriesDir)) {
     const files = fs.readdirSync(tpcdsQueriesDir).filter(f => f.endsWith('.sql'));
-    
-    // Sort files logically: query_1, query_2, ..., query_99
     files.sort((a, b) => {
-        const numA = parseInt(a.replace('query_', '').replace('.sql', ''));
-        const numB = parseInt(b.replace('query_', '').replace('.sql', ''));
+        const numA = parseInt(a.replace('query_', '').replace('.sql', ''), 10);
+        const numB = parseInt(b.replace('query_', '').replace('.sql', ''), 10);
         return numA - numB;
     });
 
@@ -34,28 +29,35 @@ if (fs.existsSync(tpcdsQueriesDir)) {
             id: `tpcds_${id}`,
             name: `TPC-DS ${id.replace('_', ' ').toUpperCase()}`,
             sqlText: sqlText.trim(),
-            ddlText: tpcdsDDL.trim()
+            schemaId: 'tpcds'
         });
     }
-    console.log(`Loaded ${files.length} TPC-DS queries.`);
 }
 
 // 2. Contoso Retail DW
 const contosoPath = path.join(__dirname, 'contoso_full.sql');
 if (fs.existsSync(contosoPath)) {
-    const contosoDDL = fs.readFileSync(contosoPath, 'utf8');
+    PRESET_SCHEMAS.contoso = fs.readFileSync(contosoPath, 'utf8').trim();
     PRESET_QUERIES["Contoso Retail DW"].push({
         id: "contoso_full",
-        name: "Contoso Retail DW (Schema Only)",
-        sqlText: "-- Write your queries against the Contoso schema here...\nSELECT * FROM FactOnlineSales;",
-        ddlText: contosoDDL.trim()
+        name: "Contoso Retail DW (Schema)",
+        sqlText: "SELECT * FROM FactOnlineSales;",
+        schemaId: 'contoso'
     });
-    console.log("Loaded Contoso schema.");
 }
 
-// 3. Output presets.js
+// 3. Output deduplicated presets.js and hydrate ddlText references at runtime
 const outPath = path.join(__dirname, 'presets.js');
-const jsCode = `window.PRESET_QUERIES = ${JSON.stringify(PRESET_QUERIES, null, 2)};\n`;
-fs.writeFileSync(outPath, jsCode, 'utf8');
+const jsCode = [
+    `window.PRESET_SCHEMAS = ${JSON.stringify(PRESET_SCHEMAS)};`,
+    `window.PRESET_QUERIES = ${JSON.stringify(PRESET_QUERIES, null, 2)};`,
+    `Object.values(window.PRESET_QUERIES).forEach(function (group) {`,
+    `  group.forEach(function (q) {`,
+    `    if (q.schemaId && !q.ddlText) q.ddlText = window.PRESET_SCHEMAS[q.schemaId] || '';`,
+    `  });`,
+    `});`,
+    ``
+].join('\n');
 
-console.log("Successfully built presets.js");
+fs.writeFileSync(outPath, jsCode, 'utf8');
+console.log(`Built presets.js (${Math.round(Buffer.byteLength(jsCode, 'utf8') / 1024)} KB)`);

@@ -1,14 +1,6 @@
 let currentBulkRegistry = null;
-/**
- * ============================================================================
- * SQL MIND MAP ENGINE - INTERACTIVE COLUMN-TO-COLUMN LINEAGE & DRAGGABLE CANVAS
- * ============================================================================
- */
-
-let cyInstance = null;
 let currentParsedData = null;
 let currentEngine = 'svg';
-let diagnosticLogsHistory = [];
 
 // Canvas Pan & Zoom & Drag State
 let currentCanvasZoom = 1.0;
@@ -85,23 +77,11 @@ function updateHiddenNodesUI() {
     }
 }
 
-function addDiagnosticLog(level, msg, err = null) {
-    const timestamp = new Date().toISOString().split('T')[1].slice(0, -1);
-    const logEntry = { timestamp, level, msg, stack: err ? err.stack : null };
-    diagnosticLogsHistory.push(logEntry);
-
-    const logBox = document.getElementById('diagnostic-log');
-    if (logBox) {
-        const div = document.createElement('div');
-        div.className = `log-line ${level}`;
-        let content = `[${timestamp}] ${msg}`;
-        if (err && err.stack) {
-            content += `\n --> STACK TRACE:\n${err.stack}`;
-        }
-        div.textContent = content;
-        logBox.appendChild(div);
-        logBox.scrollTop = logBox.scrollHeight;
-    }
+function setStatus(msg, level = 'info') {
+    const bar = document.getElementById('status-bar');
+    if (!bar) return;
+    bar.textContent = msg || '';
+    bar.className = level === 'error' ? 'status-message error' : 'status-message';
 }
 
 // ============================================================================
@@ -424,10 +404,19 @@ function generateTableSourcesReport(parsedData, sqlText) {
                 flowType: f.flowType
             }));
 
-        // Aliases used for this table
-        const aliases = Object.entries(parsedData.aliasMap)
-            .filter(([alias, tbl]) => tbl === key && alias !== key)
-            .map(([alias]) => alias);
+        // Aliases used for this table across all blocks
+        const aliasSet = new Set();
+        Object.entries(parsedData.aliasMap || {}).forEach(([alias, tbl]) => {
+            if (tbl === key && alias !== key) aliasSet.add(alias);
+        });
+        Object.values(parsedData.tables || {}).forEach(ent => {
+            if (ent.aliasMap) {
+                Object.entries(ent.aliasMap).forEach(([alias, tbl]) => {
+                    if (tbl === key && alias !== key) aliasSet.add(alias);
+                });
+            }
+        });
+        const aliases = Array.from(aliasSet);
 
         baseTables.push({
             name: key,
@@ -492,13 +481,13 @@ function renderTableSourcesReportHTML(report) {
     `;
 
     report.tables.forEach(tbl => {
-        const ddlBadge = tbl.hasDDL
-            ? '<span class="tsr-badge tsr-badge-ddl-yes">DDL ✔</span>'
-            : '<span class="tsr-badge tsr-badge-ddl-no">No DDL</span>';
+        const ddlBadge = tbl.hasDDL ?
+            '<span class="tsr-badge tsr-badge-ddl-yes">DDL</span>' :
+            '<span class="tsr-badge tsr-badge-ddl-no">No DDL</span>';
 
-        const aliasText = tbl.aliases.length > 0
-            ? ` <span style="font-size: 11px; color: #64748B; font-weight: normal;">(aliases: ${escapeHTML(tbl.aliases.join(', '))})</span>`
-            : '';
+        const aliasText = tbl.aliases.length > 0 ?
+            ` <span style="font-size: 11px; color: #64748B; font-weight: normal;">(aliases: ${escapeHTML(tbl.aliases.join(', '))})</span>` :
+            '';
 
         html += `<div class="tsr-table-section">`;
         html += `<div class="tsr-table-header">
@@ -540,7 +529,7 @@ function renderTableSourcesReportHTML(report) {
             });
             html += `</ul>`;
         } else if (tbl.hasDDL) {
-            html += `<span class="tsr-no-data">All DDL columns are referenced ✔</span>`;
+            html += `<span class="tsr-no-data">All DDL columns referenced</span>`;
         } else {
             html += `<span class="tsr-no-data">Attach DDL to compare</span>`;
         }
@@ -592,7 +581,7 @@ function generateTableSourcesPlainText(report) {
     text += `${'='.repeat(60)}\n\n`;
 
     report.tables.forEach(tbl => {
-        text += `TABLE: ${tbl.name.toUpperCase()}${tbl.hasDDL ? ' [DDL ✔]' : ' [No DDL]'}`;
+        text += `TABLE: ${tbl.name.toUpperCase()}${tbl.hasDDL ? ' [DDL]' : ' [No DDL]'}`;
         if (tbl.aliases.length > 0) text += ` (aliases: ${tbl.aliases.join(', ')})`;
         text += `\n${'-'.repeat(40)}\n`;
 
@@ -645,7 +634,6 @@ function generateTableSourcesCSV(report) {
 function renderMindMap(parsedData, keepExistingPositions = false) {
     currentEngine = 'svg';
     currentParsedData = parsedData;
-    const startT = performance.now();
 
     const cyContainer = document.getElementById('cy-canvas');
     const emptyState = document.getElementById('canvas-empty-state');
@@ -669,10 +657,7 @@ function renderMindMap(parsedData, keepExistingPositions = false) {
         if (emptyState) emptyState.style.display = 'none';
     }
 
-    // 100% NATIVE SVG CANVAS ENGINE WITH COLUMN-SPECIFIC ARROWS & DRAG/ZOOM (CYTOSCAPE DEPRECATED)
-    renderNativeSVGCanvas(parsedData, keepExistingPositions);
-    const elapsed = (performance.now() - startT).toFixed(2);
-    addDiagnosticLog('success', `Native High-Def SVG Schematic rendered in ${elapsed}ms (Column-level lineage active).`);
+    renderNativeSVGCanvas(parsedData, keepExistingPositions === true);
 }
 
 function updateViewportTransform(targetElement = null) {
@@ -961,12 +946,13 @@ function renderNativeSVGCanvas(parsedData, keepExistingPositions = false) {
         let endX = pos2.x;
         let endY = pos2.y + pos2.height / 2;
 
-        const condMatch = j.condition.match(/([a-zA-Z0-9_]+)\.([a-zA-Z0-9_]+)\s*=\s*([a-zA-Z0-9_]+)\.([a-zA-Z0-9_]+)/);
-        if (condMatch) {
-            const a1 = condMatch[1].toLowerCase(), c1 = condMatch[2].toLowerCase();
-            const a2 = condMatch[3].toLowerCase(), c2 = condMatch[4].toLowerCase();
-            const t1 = parsedData.aliasMap[a1] || a1;
-            const t2 = parsedData.aliasMap[a2] || a2;
+        const condPairs = SQLMindMapParser.parseJoinConditionPairs ? SQLMindMapParser.parseJoinConditionPairs(j.condition) : [];
+        const localJoinAliasMap = (j.blockOwner && parsedData.tables[j.blockOwner] && parsedData.tables[j.blockOwner].aliasMap) || parsedData.aliasMap;
+        for (const cp of condPairs) {
+            const a1 = cp.leftAlias, c1 = cp.leftCol;
+            const a2 = cp.rightAlias, c2 = cp.rightCol;
+            const t1 = localJoinAliasMap[a1] || a1;
+            const t2 = localJoinAliasMap[a2] || a2;
 
             if (t1 === j.source && t2 === j.target && colAnchorMap[`${j.source}.${c1}`] && colAnchorMap[`${j.target}.${c2}`]) {
                 const anc1 = colAnchorMap[`${j.source}.${c1}`];
@@ -975,6 +961,7 @@ function renderNativeSVGCanvas(parsedData, keepExistingPositions = false) {
                 startY = anc1.y;
                 endX = pos1.x < pos2.x ? anc2.leftX : anc2.rightX;
                 endY = anc2.y;
+                break;
             } else if (t2 === j.source && t1 === j.target && colAnchorMap[`${j.source}.${c2}`] && colAnchorMap[`${j.target}.${c1}`]) {
                 const anc1 = colAnchorMap[`${j.source}.${c2}`];
                 const anc2 = colAnchorMap[`${j.target}.${c1}`];
@@ -982,6 +969,7 @@ function renderNativeSVGCanvas(parsedData, keepExistingPositions = false) {
                 startY = anc1.y;
                 endX = pos1.x < pos2.x ? anc2.leftX : anc2.rightX;
                 endY = anc2.y;
+                break;
             }
         }
 
@@ -994,10 +982,10 @@ function renderNativeSVGCanvas(parsedData, keepExistingPositions = false) {
         let badgeTextColor = '#004B87';
 
         if (isFinalOutput) {
-            joinColor = '#EA580C'; // Vibrant Orange / Rust
-            strokeW = '3.5';
+            joinColor = '#EA580C';
+            strokeW = '3';
             markerId = 'arrow-join-final';
-            badgeLabel = `[FINAL OUTPUT] ${j.joinType}`;
+            badgeLabel = `FINAL: ${j.joinType}`;
             badgeBg = '#FFF7ED';
             badgeBorder = '#F97316';
             badgeTextColor = '#C2410C';
@@ -1007,7 +995,7 @@ function renderNativeSVGCanvas(parsedData, keepExistingPositions = false) {
             const safeOwnerId = j.blockOwner.replace(/[^a-zA-Z0-9_-]/g, '_');
             markerId = `arrow-join-${safeOwnerId}`;
             strokeW = '2.5';
-            badgeLabel = `[ON: ${j.blockOwner.toUpperCase()}] ${j.joinType}`;
+            badgeLabel = `${j.blockOwner}: ${j.joinType}`;
             badgeBg = '#F8FAFC';
             badgeBorder = joinColor;
             badgeTextColor = joinColor;
@@ -1113,13 +1101,14 @@ function renderNativeSVGCanvas(parsedData, keepExistingPositions = false) {
         // Collect specific column pairs contributed by source entity to target entity
         const colPairs = [];
         const tgtEntity = parsedData.tables[f.target];
+        const tgtAliasMap = (tgtEntity && tgtEntity.aliasMap) || parsedData.aliasMap;
         if (tgtEntity && tgtEntity.columns) {
             tgtEntity.columns.forEach(tgtCol => {
                 const matchesSource = (tgtCol.srcTables && tgtCol.srcTables.includes(f.source)) || (tgtCol.srcTable === f.source);
                 
                 if (tgtCol.sourceCols && tgtCol.sourceCols.length > 0) {
                     tgtCol.sourceCols.forEach(sc => {
-                        let scTbl = sc.tblPrefix ? (parsedData.aliasMap[sc.tblPrefix.toLowerCase()] || sc.tblPrefix.toLowerCase()) : null;
+                        let scTbl = sc.srcTable || (sc.tblPrefix ? (tgtAliasMap[sc.tblPrefix.toLowerCase()] || sc.tblPrefix.toLowerCase()) : null);
                         if (!scTbl && parsedData.tables[f.source] && parsedData.tables[f.source].columns.some(c => c.name.toLowerCase() === sc.srcCol.toLowerCase())) {
                             scTbl = f.source; 
                         }
@@ -1274,7 +1263,7 @@ function renderNativeSVGCanvas(parsedData, keepExistingPositions = false) {
 
         const nodeColor = getEntityColor(key, parsedData, idx);
         let borderColor = entity.type === 'output' ? '#CC4400' : nodeColor;
-        let badge = entity.type === 'table' ? '[TABLE]' : (entity.type === 'cte' ? '[CTE]' : '[OUTPUT]');
+        let badge = entity.type === 'table' ? '[TABLE]' : (entity.type === 'cte' ? '[CTE]' : (entity.type === 'temp_table' ? '[TEMP]' : '[OUTPUT]'));
 
         const shadow = document.createElementNS(svgNS, 'rect');
         shadow.setAttribute('x', pos.x + 3);
@@ -1314,12 +1303,15 @@ function renderNativeSVGCanvas(parsedData, keepExistingPositions = false) {
 
         if (entity.type === 'table' && !entity.hasDDL) {
             const warnIcon = document.createElementNS(svgNS, 'text');
-            warnIcon.setAttribute('x', pos.x + pos.width - 24);
-            warnIcon.setAttribute('y', pos.y + 19);
-            warnIcon.setAttribute('font-size', '14');
-            warnIcon.setAttribute('title', 'No CREATE TABLE script attached. Double click to add.');
+            warnIcon.setAttribute('x', pos.x + pos.width - 8);
+            warnIcon.setAttribute('y', pos.y + 18);
+            warnIcon.setAttribute('text-anchor', 'end');
+            warnIcon.setAttribute('font-family', 'Consolas, monospace');
+            warnIcon.setAttribute('font-size', '10');
+            warnIcon.setAttribute('fill', '#FDE68A');
+            warnIcon.setAttribute('title', 'No CREATE TABLE script attached. Double-click to add.');
             warnIcon.style.cursor = 'pointer';
-            warnIcon.textContent = '⚠️';
+            warnIcon.textContent = 'NO DDL';
             g.appendChild(warnIcon);
         }
 
@@ -1350,9 +1342,8 @@ function renderNativeSVGCanvas(parsedData, keepExistingPositions = false) {
             noColText.setAttribute('y', pos.y + 54);
             noColText.setAttribute('font-family', 'Consolas, monospace');
             noColText.setAttribute('font-size', '11');
-            noColText.setAttribute('font-style', 'italic');
-            noColText.setAttribute('fill', '#D97706');
-            noColText.textContent = '⚠️ Double-click to attach CREATE TABLE';
+            noColText.setAttribute('fill', '#64748B');
+            noColText.textContent = 'No DDL (double-click to add)';
             g.appendChild(noColText);
         }
 
@@ -1393,7 +1384,6 @@ function renderNativeSVGCanvas(parsedData, keepExistingPositions = false) {
             evt.preventDefault();
             evt.stopPropagation();
             hiddenNodeKeys.add(key);
-            addDiagnosticLog('info', `Box "${entity.name.toUpperCase()}" hidden via right-click.`);
             renderNativeSVGCanvas(currentParsedData, true);
             updateHiddenNodesUI();
         });
@@ -1510,11 +1500,12 @@ function getUltimateColumnSources(entityKey, colName, parsedData, visited = new 
     } else {
         // Trace via column definition if flows didn't explicitly link it
         const colDef = (entity.columns || []).find(c => c.name.toLowerCase() === colName.toLowerCase());
+        const entityAliasMap = entity.aliasMap || parsedData.aliasMap;
         if (colDef) {
             // If the column has unionSources (from UNION arms), trace each arm separately
             if (colDef.sourceCols && colDef.sourceCols.length > 0) {
                 colDef.sourceCols.forEach(sc => {
-                    let upstreamTbl = sc.tblPrefix ? (parsedData.aliasMap[sc.tblPrefix.toLowerCase()] || sc.tblPrefix.toLowerCase()) : null;
+                    let upstreamTbl = sc.srcTable || (sc.tblPrefix ? (entityAliasMap[sc.tblPrefix.toLowerCase()] || sc.tblPrefix.toLowerCase()) : null);
                     if (upstreamTbl && parsedData.tables[upstreamTbl]) {
                         results.push(...getUltimateColumnSources(upstreamTbl, sc.srcCol, parsedData, new Set(visited)));
                     } else if (entity.sources && entity.sources.length > 0) {
@@ -1531,9 +1522,9 @@ function getUltimateColumnSources(entityKey, colName, parsedData, visited = new 
             } else if (colDef.unionSources && colDef.unionSources.length > 0) {
                 colDef.unionSources.forEach(us => {
                     const srcColName = us.srcCol || colDef.srcCol || colName;
-                    let upTbl = null;
-                    if (us.tblPrefix) {
-                        upTbl = parsedData.aliasMap[us.tblPrefix.toLowerCase()] || us.tblPrefix.toLowerCase();
+                    let upTbl = us.srcTable || null;
+                    if (!upTbl && us.tblPrefix) {
+                        upTbl = entityAliasMap[us.tblPrefix.toLowerCase()] || us.tblPrefix.toLowerCase();
                     }
                     if (upTbl && parsedData.tables[upTbl]) {
                         results.push(...getUltimateColumnSources(upTbl, srcColName, parsedData, new Set(visited)));
@@ -1552,9 +1543,9 @@ function getUltimateColumnSources(entityKey, colName, parsedData, visited = new 
                 });
             } else if (colDef.srcCol) {
                 // Check srcTables array first (may contain multiple sources from UNION)
-                const tablesToTrace = (colDef.srcTables && colDef.srcTables.length > 0) 
-                    ? colDef.srcTables 
-                    : (colDef.srcTable ? [colDef.srcTable] : []);
+                const tablesToTrace = (colDef.srcTables && colDef.srcTables.length > 0) ?
+                    colDef.srcTables :
+                    (colDef.srcTable ? [colDef.srcTable] : []);
                 
                 if (tablesToTrace.length > 0) {
                     tablesToTrace.forEach(upTbl => {
@@ -1595,86 +1586,76 @@ function populateNodeInspector(entity, nodeId) {
     const inspector = document.getElementById('inspector-content');
     if (!inspector || !entity) return;
 
-    let typeBadge = entity.type === 'table' ? 'Source Table' : (entity.type === 'cte' ? 'CTE' : 'Output Query Node');
-    let headerColor = entity.type === 'table' ? '#003366' : (entity.type === 'cte' ? '#006644' : '#CC4400');
+    let typeBadge = entity.type === 'table' ? 'Table' : (entity.type === 'cte' ? 'CTE' : (entity.type === 'temp_table' ? 'Temp Table' : 'Output'));
+    const colCount = entity.columns ? entity.columns.length : 0;
 
     let html = `
-        <div class="inspector-section-title" style="border-left-color: ${headerColor};">
-            ${escapeHTML(entity.name.toUpperCase())} (${typeBadge})
-        </div>
-        <div style="margin-bottom: 12px; padding: 10px; background: #F8FAFC; border: 1px solid #E2E8F0; border-radius: 6px; display: flex; align-items: center; justify-content: space-between;">
+        <div class="inspector-header-bar">
             <div>
-                <div style="font-size: 11px; font-weight: bold; color: #334155; text-transform: uppercase;">Lineage & Box Color</div>
-                <div style="font-size: 11px; color: #64748B;">Customize node & outgoing arrow colors</div>
+                <div class="inspector-entity-name">${escapeHTML(entity.name)}</div>
+                <div class="inspector-meta">${typeBadge} &middot; ${colCount} column${colCount === 1 ? '' : 's'}</div>
             </div>
-            <div style="display: flex; align-items: center; gap: 8px;">
-                <input type="color" id="inspector-color-picker" value="${getEntityColor(nodeId, currentParsedData)}" style="width: 32px; height: 28px; padding: 0; border: 1px solid #CBD5E1; border-radius: 4px; cursor: pointer;">
-                <button id="btn-reset-entity-color" class="bom-btn bom-btn-sm" style="padding: 4px 8px; font-size: 11px;" title="Reset to default palette color">Reset</button>
+            <div class="inspector-color-controls">
+                <input type="color" id="inspector-color-picker" value="${getEntityColor(nodeId, currentParsedData)}" title="Node and lineage color" style="width: 26px; height: 24px; padding: 0; border: 1px solid #CBD5E1; border-radius: 3px; cursor: pointer;">
+                <button id="btn-reset-entity-color" class="toolbar-btn" style="padding: 2px 6px; font-size: 11px;" title="Reset color">Reset</button>
             </div>
         </div>
-        <table class="bom-table">
-            <tbody>
-                <tr><th style="width: 35%;">Entity Name</th><td><strong>${escapeHTML(entity.name)}</strong></td></tr>
-                <tr><th>Type</th><td>${typeBadge}</td></tr>
-                <tr><th>Total Columns</th><td>${entity.columns ? entity.columns.length : 0}</td></tr>
-            </tbody>
-        </table>
     `;
 
-    html += `<div class="inspector-section-title">Column Inventory</div>`;
+    html += `<div class="inspector-section-title">Columns</div>`;
     if (entity.columns && entity.columns.length > 0) {
         html += `
             <table class="bom-table">
                 <thead>
                     <tr>
                         <th>Key</th>
-                        <th>Column Name</th>
-                        <th>Source / Renamed From</th>
-                        <th>Data Type</th>
-                        <th>Foreign Reference</th>
+                        <th>Column</th>
+                        <th>Source</th>
+                        <th>Type</th>
+                        <th>Ref</th>
                     </tr>
                 </thead>
                 <tbody>
         `;
         entity.columns.forEach(col => {
-            let pkLabel = col.isCompositePK ? 'Comp PK' : 'PK';
+            let pkLabel = col.isCompositePK ? 'CPK' : 'PK';
             let keyStr = col.isPK ? `<span class="badge-pk">${pkLabel}</span>` : '';
             if (col.isFK) keyStr += '<span class="badge-fk">FK</span>';
             if (!keyStr) keyStr = '-';
 
             let sourceInfo = '-';
             if (col.srcCol && col.srcCol.toLowerCase() !== col.name.toLowerCase()) {
-                sourceInfo = `<span style="background: #FEF3C7; color: #92400E; padding: 2px 6px; border-radius: 4px; font-size: 11px; font-weight: bold;">Renamed ← ${escapeHTML(col.tblPrefix ? col.tblPrefix + '.' : '')}${escapeHTML(col.srcCol)}</span>`;
+                sourceInfo = `<span style="background: #FEF3C7; color: #92400E; padding: 1px 4px; border-radius: 2px; font-size: 11px;">&larr; ${escapeHTML(col.tblPrefix ? col.tblPrefix + '.' : '')}${escapeHTML(col.srcCol)}</span>`;
             } else if (col.srcCol) {
                 sourceInfo = `<span style="color: #64748B; font-size: 11px;">${escapeHTML(col.tblPrefix ? col.tblPrefix + '.' : '')}${escapeHTML(col.srcCol)}</span>`;
             }
 
             html += `
                 <tr>
-                    <td style="text-align: center;">${keyStr}</td>
+                    <td>${keyStr}</td>
                     <td><strong>${escapeHTML(col.name)}</strong></td>
                     <td>${sourceInfo}</td>
-                    <td style="font-family: monospace; color: #004B87;">${escapeHTML(col.type)}</td>
+                    <td style="font-family: monospace; color: #1E40AF;">${escapeHTML(col.type)}</td>
                     <td style="font-size: 11px;">${escapeHTML(col.references || '-')}</td>
                 </tr>
             `;
         });
         html += `</tbody></table>`;
     } else {
-        html += `<p style="padding: 10px; color: #666; font-size: 11px; background: #FFF; border: 1px solid #CCC;">No columns loaded. Paste CREATE TABLE script in the 'Source Schema' tab and run parser to see column details.</p>`;
+        html += `<p style="padding: 8px; color: #64748B; font-size: 11px;">No columns loaded. Add DDL in the DDL Schema tab or double-click the table node.</p>`;
     }
 
     if (entity.type === 'cte' || entity.type === 'output') {
-        html += `<div class="inspector-section-title">Ultimate Base Table Sources (Ignoring Transforms)</div>`;
+        html += `<div class="inspector-section-title">Base Table Lineage</div>`;
         if (entity.columns && entity.columns.length > 0) {
             html += `
                 <table class="bom-table">
                     <thead>
                         <tr>
-                            <th>CTE / Output Column</th>
-                            <th>Ultimate Source Table</th>
-                            <th>Ultimate Source Column</th>
-                            <th>Source Data Type</th>
+                            <th>Column</th>
+                            <th>Base Table</th>
+                            <th>Source Column</th>
+                            <th>Type</th>
                         </tr>
                     </thead>
                     <tbody>
@@ -1685,25 +1666,25 @@ function populateNodeInspector(entity, nodeId) {
                     ultimateSources.forEach((src) => {
                         html += `
                             <tr>
-                                <td><strong>${col.name}</strong></td>
-                                <td style="color: #003366; font-weight: bold;">${src.table}</td>
-                                <td style="font-family: monospace;">${src.column}</td>
-                                <td style="font-family: monospace; color: #004B87;">${src.type}</td>
+                                <td><strong>${escapeHTML(col.name)}</strong></td>
+                                <td>${escapeHTML(src.table)}</td>
+                                <td style="font-family: monospace;">${escapeHTML(src.column)}</td>
+                                <td style="font-family: monospace; color: #1E40AF;">${escapeHTML(src.type)}</td>
                             </tr>
                         `;
                     });
                 } else {
                     html += `
                         <tr>
-                            <td><strong>${col.name}</strong></td>
-                            <td colspan="3" style="color: #64748B; font-style: italic;">Computed expression or untraced origin</td>
+                            <td><strong>${escapeHTML(col.name)}</strong></td>
+                            <td colspan="3" style="color: #64748B;">Computed / untraced</td>
                         </tr>
                     `;
                 }
             });
             html += `</tbody></table>`;
         } else {
-            html += `<p style="padding: 10px; color: #666; font-size: 11px; background: #FFF; border: 1px solid #CCC;">No columns extracted to trace lineage.</p>`;
+            html += `<p style="padding: 8px; color: #64748B; font-size: 11px;">No columns extracted.</p>`;
         }
     }
 
@@ -1713,25 +1694,25 @@ function populateNodeInspector(entity, nodeId) {
 
         if (internalJoins.length > 0) {
             html += `
-                <div class="inspector-section-title">Internal Joins Defined Inside ${entity.type === 'cte' ? 'This CTE' : (entity.type === 'output' ? 'This Query Output' : 'This Table')}</div>
+                <div class="inspector-section-title">Internal Joins</div>
                 <table class="bom-table">
                     <thead>
                         <tr>
-                            <th>Join Type</th>
-                            <th>Partner Entity</th>
-                            <th>ON Condition</th>
+                            <th>Type</th>
+                            <th>Tables</th>
+                            <th>ON</th>
                         </tr>
                     </thead>
                     <tbody>
             `;
             internalJoins.forEach(j => {
-                let partner = (j.source === nodeId || j.blockOwner === nodeId && j.target !== nodeId) ? j.target : j.source;
+                let partner = (j.source === nodeId || (j.blockOwner === nodeId && j.target !== nodeId)) ? j.target : j.source;
                 if (j.source !== nodeId && j.target !== nodeId) partner = `${j.source} + ${j.target}`;
                 html += `
                     <tr>
-                        <td><strong style="color: #003366;">${j.joinType}</strong></td>
-                        <td><strong>${partner}</strong></td>
-                        <td style="font-family: monospace; font-size: 11px;">${j.condition}</td>
+                        <td><strong>${escapeHTML(j.joinType)}</strong></td>
+                        <td>${escapeHTML(partner)}</td>
+                        <td style="font-family: monospace; font-size: 11px;">${escapeHTML(j.condition)}</td>
                     </tr>
                 `;
             });
@@ -1740,14 +1721,14 @@ function populateNodeInspector(entity, nodeId) {
 
         if (downstreamJoins.length > 0) {
             html += `
-                <div class="inspector-section-title">Downstream Joins Referencing ${nodeId}</div>
+                <div class="inspector-section-title">Downstream Joins</div>
                 <table class="bom-table">
                     <thead>
                         <tr>
-                            <th>Join Type</th>
-                            <th>Partner Entity</th>
-                            <th>Joined In Block</th>
-                            <th>ON Condition</th>
+                            <th>Type</th>
+                            <th>Partner</th>
+                            <th>In</th>
+                            <th>ON</th>
                         </tr>
                     </thead>
                     <tbody>
@@ -1756,10 +1737,10 @@ function populateNodeInspector(entity, nodeId) {
                 let partner = j.source === nodeId ? j.target : j.source;
                 html += `
                     <tr>
-                        <td><strong style="color: #C2410C;">${j.joinType}</strong></td>
-                        <td><strong>${partner}</strong></td>
-                        <td><span style="background: #FEF3C7; color: #92400E; padding: 2px 6px; border-radius: 4px; font-size: 10px; font-weight: bold;">${j.blockOwner || 'main_query'}</span></td>
-                        <td style="font-family: monospace; font-size: 11px;">${j.condition}</td>
+                        <td><strong>${escapeHTML(j.joinType)}</strong></td>
+                        <td>${escapeHTML(partner)}</td>
+                        <td style="font-size: 11px;">${escapeHTML(j.blockOwner || 'output')}</td>
+                        <td style="font-family: monospace; font-size: 11px;">${escapeHTML(j.condition)}</td>
                     </tr>
                 `;
             });
@@ -1769,8 +1750,8 @@ function populateNodeInspector(entity, nodeId) {
 
     if (entity.sql) {
         html += `
-            <div class="inspector-section-title">Query Definition</div>
-            <pre class="sql-snippet-box">${entity.sql}</pre>
+            <div class="inspector-section-title">SQL</div>
+            <pre class="sql-snippet-box">${escapeHTML(entity.sql)}</pre>
         `;
     }
 
@@ -1804,30 +1785,25 @@ function populateEdgeInspector(edgeData) {
     if (edgeData.edgeType === 'join' && edgeData.joinDetails) {
         const j = edgeData.joinDetails;
         inspector.innerHTML = `
-            <div class="inspector-section-title" style="border-left-color: #004B87;">
-                JOIN DETAILS: ${j.joinType}
-            </div>
+            <div class="inspector-section-title">${escapeHTML(j.joinType)}</div>
             <table class="bom-table">
                 <tbody>
-                    <tr><th style="width: 35%;">Join Type</th><td><strong style="color: #004B87;">${j.joinType}</strong></td></tr>
-                    <tr><th>Left Table</th><td><strong>${j.source}</strong></td></tr>
-                    <tr><th>Right Table</th><td><strong>${j.target}</strong></td></tr>
-                    <tr><th>Query Block</th><td>${j.blockOwner}</td></tr>
+                    <tr><th style="width: 32%;">Left</th><td><strong>${escapeHTML(j.source)}</strong></td></tr>
+                    <tr><th>Right</th><td><strong>${escapeHTML(j.target)}</strong></td></tr>
+                    <tr><th>Scope</th><td>${escapeHTML(j.blockOwner)}</td></tr>
                 </tbody>
             </table>
             <div class="inspector-section-title">ON Condition</div>
-            <pre class="sql-snippet-box" style="font-size: 13px; color: #003366; font-weight: bold;">${j.condition}</pre>
+            <pre class="sql-snippet-box">${escapeHTML(j.condition)}</pre>
         `;
     } else {
         inspector.innerHTML = `
-            <div class="inspector-section-title" style="border-left-color: #006644;">
-                DATA FLOW CONNECTION
-            </div>
+            <div class="inspector-section-title">Data Flow</div>
             <table class="bom-table">
                 <tbody>
-                    <tr><th style="width: 35%;">Flow Type</th><td><strong>${edgeData.label}</strong></td></tr>
-                    <tr><th>Source</th><td>${edgeData.source}</td></tr>
-                    <tr><th>Target</th><td>${edgeData.target}</td></tr>
+                    <tr><th style="width: 32%;">Type</th><td>${escapeHTML(edgeData.flowType || edgeData.label || 'Data Flow')}</td></tr>
+                    <tr><th>Source</th><td><strong>${escapeHTML(edgeData.source)}</strong></td></tr>
+                    <tr><th>Target</th><td><strong>${escapeHTML(edgeData.target)}</strong></td></tr>
                 </tbody>
             </table>
         `;
@@ -1909,7 +1885,7 @@ function submitDDLModal() {
     });
 
     if (missingCols.length > 0) {
-        errorBox.textContent = `⚠️ Column Mismatch Error: The CREATE TABLE script does not align with the columns defined/referenced by your SQL query for table '${currentModalTableName}'. Missing required column(s): ${missingCols.map(c => `'${c}'`).join(', ')}.`;
+        errorBox.textContent = `Missing columns referenced by query for '${currentModalTableName}': ${missingCols.map(c => `'${c}'`).join(', ')}.`;
         errorBox.style.display = 'block';
         return;
     }
@@ -1927,7 +1903,7 @@ function submitDDLModal() {
         }
     }
 
-    addDiagnosticLog('success', `Attached CREATE TABLE script for "${currentModalTableName}" (${parsedSchema.columns.length} columns verified against query).`);
+    setStatus(`Updated DDL for ${currentModalTableName}`);
     closeDDLModal();
 
     const btnParse = document.getElementById('btn-parse-sql');
@@ -1973,12 +1949,9 @@ document.addEventListener('DOMContentLoaded', () => {
         });
     }
 
-    function runEngineSafe(enginePref = null) {
+    function runEngineSafe() {
         try {
-            const logBox = document.getElementById('diagnostic-log');
-            if (logBox) logBox.innerHTML = '';
-            diagnosticLogsHistory = [];
-            addDiagnosticLog('info', 'Starting SQL Mind Map execution...');
+            setStatus('');
 
             const ddlEl = document.getElementById('ddl-input');
             const sqlEl = document.getElementById('sql-input');
@@ -1989,10 +1962,10 @@ document.addEventListener('DOMContentLoaded', () => {
             const ddlSchemas = SQLMindMapParser.parseDDL(ddlText);
             const parsedData = SQLMindMapParser.parseSQL(sqlText, ddlSchemas);
 
-            renderMindMap(parsedData, enginePref);
+            renderMindMap(parsedData, false);
         } catch (err) {
-            console.error('Execution failure caught:', err);
-            addDiagnosticLog('error', `CRITICAL EXECUTION ERROR: ${err.message || err.toString()}`, err);
+            console.error('Parse failure:', err);
+            setStatus(`Error: ${err.message || err.toString()}`, 'error');
         }
     }
 
@@ -2026,14 +1999,16 @@ document.addEventListener('DOMContentLoaded', () => {
                 document.getElementById('ddl-input').value = REDUNDANCY_TEST_DDL.trim();
                 document.getElementById('sql-input').value = REDUNDANCY_TEST_SQL.trim();
             } else if (flatPresets[val]) {
-                document.getElementById('ddl-input').value = flatPresets[val].ddlText;
-                document.getElementById('sql-input').value = flatPresets[val].sqlText;
+                const preset = flatPresets[val];
+                const sharedDDL = (preset.schemaId && window.PRESET_SCHEMAS) ? window.PRESET_SCHEMAS[preset.schemaId] : '';
+                document.getElementById('ddl-input').value = preset.ddlText !== undefined ? preset.ddlText : (sharedDDL || '');
+                document.getElementById('sql-input').value = preset.sqlText;
             }
             persistentNodePositions = {};
             entityCustomColors = {};
             hiddenNodeKeys.clear();
             updateHiddenNodesUI();
-            runEngineSafe('svg');
+            runEngineSafe();
         });
     }
 
@@ -2120,46 +2095,47 @@ document.addEventListener('DOMContentLoaded', () => {
     }
     if (btnCopyMermaid) {
         btnCopyMermaid.addEventListener('click', () => {
-            if (mermaidOutput) {
-                mermaidOutput.select();
-                document.execCommand('copy');
-                const originalText = btnCopyMermaid.innerText;
-                btnCopyMermaid.innerText = '✅ Copied!';
-                setTimeout(() => btnCopyMermaid.innerText = originalText, 2000);
+            if (mermaidOutput && navigator.clipboard) {
+                navigator.clipboard.writeText(mermaidOutput.value).then(() => {
+                    const originalText = btnCopyMermaid.innerText;
+                    btnCopyMermaid.innerText = 'Copied';
+                    setTimeout(() => { btnCopyMermaid.innerText = originalText; }, 1500);
+                });
             }
         });
     }
 
 
-    const btnParse = document.getElementById('btn-parse-sql');
-    if (btnParse) btnParse.addEventListener('click', () => {
+    const triggerParse = () => {
         persistentNodePositions = {};
         entityCustomColors = {};
         hiddenNodeKeys.clear();
         updateHiddenNodesUI();
-        runEngineSafe('svg');
+        runEngineSafe();
+    };
+
+    const btnParse = document.getElementById('btn-parse-sql');
+    if (btnParse) btnParse.addEventListener('click', triggerParse);
+
+    ['sql-input', 'ddl-input'].forEach(id => {
+        const el = document.getElementById(id);
+        if (el) {
+            el.addEventListener('keydown', (evt) => {
+                if ((evt.ctrlKey || evt.metaKey) && evt.key === 'Enter') {
+                    evt.preventDefault();
+                    triggerParse();
+                }
+            });
+        }
     });
 
     const btnResetHidden = document.getElementById('btn-reset-hidden');
     if (btnResetHidden) btnResetHidden.addEventListener('click', () => {
         hiddenNodeKeys.clear();
-        addDiagnosticLog('info', 'Restored all hidden boxes.');
         if (currentParsedData) {
             renderNativeSVGCanvas(currentParsedData, true);
         }
         updateHiddenNodesUI();
-    });
-
-    const btnZoomIn = document.getElementById('btn-zoom-in');
-    if (btnZoomIn) btnZoomIn.addEventListener('click', () => {
-        currentCanvasZoom = Math.min(5.0, currentCanvasZoom * 1.25);
-        updateViewportTransform();
-    });
-
-    const btnZoomOut = document.getElementById('btn-zoom-out');
-    if (btnZoomOut) btnZoomOut.addEventListener('click', () => {
-        currentCanvasZoom = Math.max(0.15, currentCanvasZoom * 0.8);
-        updateViewportTransform();
     });
 
     const btnFit = document.getElementById('btn-fit-view');
@@ -2168,21 +2144,6 @@ document.addEventListener('DOMContentLoaded', () => {
         currentCanvasPanX = 0;
         currentCanvasPanY = 0;
         updateViewportTransform();
-    });
-
-    const btnCopyLogs = document.getElementById('btn-copy-logs');
-    if (btnCopyLogs) btnCopyLogs.addEventListener('click', () => {
-        const logText = diagnosticLogsHistory.map(e => {
-            let t = `[${e.timestamp}] [${e.level.toUpperCase()}] ${e.msg}`;
-            if (e.stack) t += `\n   STACK TRACE:\n${e.stack}`;
-            return t;
-        }).join('\n\n');
-        navigator.clipboard.writeText(logText).then(() => {
-            btnCopyLogs.textContent = '✔ Copied!';
-            setTimeout(() => { btnCopyLogs.textContent = '📋 Copy Logs'; }, 2000);
-        }).catch(() => {
-            alert('Failed to copy logs. Check console or select logs directly.');
-        });
     });
 
     const btnSaveConfig = document.getElementById('btn-save-config');
@@ -2217,7 +2178,7 @@ document.addEventListener('DOMContentLoaded', () => {
             a.click();
             document.body.removeChild(a);
             URL.revokeObjectURL(url);
-            addDiagnosticLog('info', `Saved configuration to file sql_mind_map_session_${dateStr}.mindmap.json`);
+            setStatus(`Saved ${a.download}`);
         });
     }
 
@@ -2253,85 +2214,27 @@ document.addEventListener('DOMContentLoaded', () => {
                     updateHiddenNodesUI();
 
                     if (data.spotlightEnabled !== undefined) {
-                        isSpotlightEnabled = data.spotlightEnabled;
-                        const spotlightStatusEl = document.getElementById('spotlight-status');
+                        isSpotlightEnabled = Boolean(data.spotlightEnabled);
                         const btnToggleSpot = document.getElementById('btn-toggle-spotlight');
-                        if (isSpotlightEnabled) {
-                            if (spotlightStatusEl) {
-                                spotlightStatusEl.textContent = 'ON';
-                                spotlightStatusEl.style.color = '#006644';
-                            }
-                            if (btnToggleSpot) {
-                                btnToggleSpot.style.background = '#ECFDF5';
-                                btnToggleSpot.style.borderColor = '#10B981';
-                            }
-                        } else {
-                            if (spotlightStatusEl) {
-                                spotlightStatusEl.textContent = 'OFF';
-                                spotlightStatusEl.style.color = '#64748B';
-                            }
-                            if (btnToggleSpot) {
-                                btnToggleSpot.style.background = '#F8FAFC';
-                                btnToggleSpot.style.borderColor = '#CBD5E1';
-                            }
-                        }
+                        if (btnToggleSpot) btnToggleSpot.classList.toggle('active', isSpotlightEnabled);
                     }
 
                     if (data.cteJoinsVisible !== undefined) {
-                        showCteJoins = data.cteJoinsVisible;
-                        const cteStatusEl = document.getElementById('cte-joins-status');
+                        showCteJoins = Boolean(data.cteJoinsVisible);
                         const btnToggleCte = document.getElementById('btn-toggle-cte-joins');
-                        if (showCteJoins) {
-                            if (cteStatusEl) {
-                                cteStatusEl.textContent = 'ON';
-                                cteStatusEl.style.color = '#15803D';
-                            }
-                            if (btnToggleCte) {
-                                btnToggleCte.style.background = '#F0FDF4';
-                                btnToggleCte.style.borderColor = '#BBF7D0';
-                            }
-                        } else {
-                            if (cteStatusEl) {
-                                cteStatusEl.textContent = 'OFF';
-                                cteStatusEl.style.color = '#64748B';
-                            }
-                            if (btnToggleCte) {
-                                btnToggleCte.style.background = '#F8FAFC';
-                                btnToggleCte.style.borderColor = '#CBD5E1';
-                            }
-                        }
+                        if (btnToggleCte) btnToggleCte.classList.toggle('active', showCteJoins);
                     }
 
                     if (data.finalJoinsVisible !== undefined) {
-                        showFinalJoins = data.finalJoinsVisible;
-                        const finalStatusEl = document.getElementById('final-joins-status');
+                        showFinalJoins = Boolean(data.finalJoinsVisible);
                         const btnToggleFinal = document.getElementById('btn-toggle-final-joins');
-                        if (showFinalJoins) {
-                            if (finalStatusEl) {
-                                finalStatusEl.textContent = 'ON';
-                                finalStatusEl.style.color = '#C2410C';
-                            }
-                            if (btnToggleFinal) {
-                                btnToggleFinal.style.background = '#FFF7ED';
-                                btnToggleFinal.style.borderColor = '#FED7AA';
-                            }
-                        } else {
-                            if (finalStatusEl) {
-                                finalStatusEl.textContent = 'OFF';
-                                finalStatusEl.style.color = '#64748B';
-                            }
-                            if (btnToggleFinal) {
-                                btnToggleFinal.style.background = '#F8FAFC';
-                                btnToggleFinal.style.borderColor = '#CBD5E1';
-                            }
-                        }
+                        if (btnToggleFinal) btnToggleFinal.classList.toggle('active', showFinalJoins);
                     }
 
-                    runEngineSafe('svg');
-                    addDiagnosticLog('info', `Successfully imported configuration file: ${file.name}`);
+                    runEngineSafe();
+                    setStatus(`Imported ${file.name}`);
                 } catch (err) {
-                    addDiagnosticLog('error', `Failed to parse imported configuration file: ${err.message}`, err);
-                    alert('Invalid configuration file format.');
+                    setStatus(`Invalid config file: ${err.message}`, 'error');
                 }
             };
             reader.readAsText(file);
@@ -2349,7 +2252,7 @@ document.addEventListener('DOMContentLoaded', () => {
         entityCustomColors = {};
         hiddenNodeKeys.clear();
         updateHiddenNodesUI();
-        if (cyInstance != null) { try { cyInstance.destroy(); } catch(e){} cyInstance = null; }
+        currentParsedData = null;
         const cyContainer = document.getElementById('cy-canvas');
         if (cyContainer) cyContainer.innerHTML = '';
         const emptyState = document.getElementById('canvas-empty-state');
@@ -2358,7 +2261,7 @@ document.addEventListener('DOMContentLoaded', () => {
         if (inspectorBox) {
             inspectorBox.innerHTML = `
                 <div class="inspector-placeholder">
-                    <p>Click any <strong>Table Node</strong>, <strong>CTE Node</strong>, or <strong>Join Arrow</strong> on the diagram to inspect its columns, join conditions, and SQL definitions.</p>
+                    Select a node or edge to inspect columns, joins, and lineage.
                 </div>
             `;
         }
@@ -2366,8 +2269,7 @@ document.addEventListener('DOMContentLoaded', () => {
         if (document.getElementById('stat-ctes')) document.getElementById('stat-ctes').textContent = '0';
         if (document.getElementById('stat-joins')) document.getElementById('stat-joins').textContent = '0';
         if (document.getElementById('stat-cols')) document.getElementById('stat-cols').textContent = '0';
-        const logBox = document.getElementById('diagnostic-log');
-        if (logBox) logBox.innerHTML = '<div class="log-line info">Inputs cleared. Paste your SQL scripts and run parser.</div>';
+        setStatus('');
     });
 
     // DDL Modal Events
@@ -2442,13 +2344,12 @@ document.addEventListener('DOMContentLoaded', () => {
                             });
                         }
                         // Check unionSources
+                        const entAliasMap = entity.aliasMap || parsedData.aliasMap;
                         if (col.unionSources && col.unionSources.length > 0) {
                             col.unionSources.forEach(us => {
-                                if (us.tblPrefix) {
-                                    const mapped = parsedData.aliasMap[us.tblPrefix.toLowerCase()] || us.tblPrefix.toLowerCase();
-                                    if (consumedFromCTE[mapped] && us.srcCol) {
-                                        consumedFromCTE[mapped].add(us.srcCol.toLowerCase());
-                                    }
+                                const mapped = us.srcTable || (us.tblPrefix ? (entAliasMap[us.tblPrefix.toLowerCase()] || us.tblPrefix.toLowerCase()) : null);
+                                if (mapped && consumedFromCTE[mapped] && us.srcCol) {
+                                    consumedFromCTE[mapped].add(us.srcCol.toLowerCase());
                                 }
                             });
                         }
@@ -2457,22 +2358,14 @@ document.addEventListener('DOMContentLoaded', () => {
 
                 // Also check join conditions for column references
                 parsedData.joins.forEach(j => {
-                    if (j.condition && j.condition !== 'Cross / Natural Join') {
-                        const condParts = j.condition.match(/([a-zA-Z0-9_]+)\.([a-zA-Z0-9_]+)\s*=\s*([a-zA-Z0-9_]+)\.([a-zA-Z0-9_]+)/g);
-                        if (condParts) {
-                            condParts.forEach(part => {
-                                const m = part.match(/([a-zA-Z0-9_]+)\.([a-zA-Z0-9_]+)\s*=\s*([a-zA-Z0-9_]+)\.([a-zA-Z0-9_]+)/);
-                                if (m) {
-                                    const t1 = parsedData.aliasMap[m[1].toLowerCase()] || m[1].toLowerCase();
-                                    const c1 = m[2].toLowerCase();
-                                    const t2 = parsedData.aliasMap[m[3].toLowerCase()] || m[3].toLowerCase();
-                                    const c2 = m[4].toLowerCase();
-                                    if (consumedFromCTE[t1]) consumedFromCTE[t1].add(c1);
-                                    if (consumedFromCTE[t2]) consumedFromCTE[t2].add(c2);
-                                }
-                            });
-                        }
-                    }
+                    const joinAliasMap = (j.blockOwner && parsedData.tables[j.blockOwner] && parsedData.tables[j.blockOwner].aliasMap) || parsedData.aliasMap;
+                    const condPairs = SQLMindMapParser.parseJoinConditionPairs ? SQLMindMapParser.parseJoinConditionPairs(j.condition) : [];
+                    condPairs.forEach(cp => {
+                        const t1 = joinAliasMap[cp.leftAlias] || cp.leftAlias;
+                        const t2 = joinAliasMap[cp.rightAlias] || cp.rightAlias;
+                        if (consumedFromCTE[t1]) consumedFromCTE[t1].add(cp.leftCol);
+                        if (consumedFromCTE[t2]) consumedFromCTE[t2].add(cp.rightCol);
+                    });
                 });
 
                 // Identify CTE columns that are never consumed
@@ -2501,15 +2394,15 @@ document.addEventListener('DOMContentLoaded', () => {
                         }
 
                         if (currentCte && parsedData.tables[currentCte] && parsedData.tables[currentCte].type === 'cte') {
-                            parsedData.tables[currentCte].columns.forEach(col => {
+                            for (const col of parsedData.tables[currentCte].columns) {
                                 if (unusedCols.has(`${currentCte}.${col.name.toLowerCase()}`)) {
                                     const regex = new RegExp(`(^|[,\\s])(?:[a-zA-Z0-9_]+\\.)?${col.name}\\b(?:\\s+AS\\s+[a-zA-Z0-9_]+)?(?:\\s*,)?$`, 'i');
-                                    if (regex.test(trimmed) && !trimmed.includes('SELECT ') && !trimmed.includes('\u26a0\ufe0f TIER 1 PRUNED')) {
-                                        lines[i] = `-- ${line} -- [\u26a0\ufe0f TIER 1 PRUNED: Column '${col.name}' not referenced by any downstream CTE or final query]`;
+                                    if (regex.test(trimmed) && !trimmed.includes('SELECT ') && !trimmed.includes('[TIER 1:')) {
+                                        lines[i] = `-- ${line} -- [TIER 1: Unused column '${col.name}']`;
                                         changesCount++;
                                     }
                                 }
-                            });
+                            }
                         }
                         if (trimmed.startsWith(')') && (trimmed === '),' || trimmed === ')' || trimmed.startsWith(') SELECT'))) {
                             currentCte = null;
@@ -2595,10 +2488,10 @@ document.addEventListener('DOMContentLoaded', () => {
                     const scannerNames = scanners.map(s => s.cte === 'main_query_output' ? 'Final Query' : s.cte).join(', ');
                     for (let i = 0; i < lines.length; i++) {
                         const trimmed = lines[i].trim();
-                        if (trimmed.startsWith('--') || trimmed.includes('\u26a0\ufe0f TIER 2')) continue;
+                        if (trimmed.startsWith('--') || trimmed.includes('[TIER 2:')) continue;
                         const fromJoinPattern = new RegExp(`\\b(?:FROM|JOIN)\\s+(?:[\\w.]*\\.)?${baseTbl}\\b`, 'i');
                         if (fromJoinPattern.test(trimmed)) {
-                            lines[i] = `${lines[i]} -- [\u26a0\ufe0f TIER 2 REDUNDANCY: '${baseTbl}' scanned in ${scanners.length} blocks (${scannerNames}); consider consolidating into a single CTE]`;
+                            lines[i] = `${lines[i]} -- [TIER 2: '${baseTbl}' scanned in ${scanners.length} blocks (${scannerNames})]`;
                             changesCount++;
                         }
                     }
@@ -2608,10 +2501,9 @@ document.addEventListener('DOMContentLoaded', () => {
                 redundantJoins.forEach(rj => {
                     for (let i = 0; i < lines.length; i++) {
                         const trimmed = lines[i].trim();
-                        if (trimmed.startsWith('--') || trimmed.includes('\u26a0\ufe0f TIER 2')) continue;
+                        if (trimmed.startsWith('--') || trimmed.includes('[TIER 2:')) continue;
                         const joinPattern = new RegExp(`\\bJOIN\\s+(?:[\\w.]*\\.)?${rj.joinedTable}\\b`, 'i');
                         if (joinPattern.test(trimmed)) {
-                            // Verify we're inside the correct CTE block context
                             let inCorrectBlock = false;
                             for (let k = i - 1; k >= 0; k--) {
                                 const prev = lines[k].trim();
@@ -2623,7 +2515,7 @@ document.addEventListener('DOMContentLoaded', () => {
                                 if (prev.startsWith(')') && (prev === '),' || prev === ')')) break;
                             }
                             if (inCorrectBlock) {
-                                lines[i] = `${lines[i]} -- [\u26a0\ufe0f TIER 2 REDUNDANCY: JOIN to '${rj.joinedTable}' in CTE '${rj.ownerCTE}' — no output columns from this table are used; join may be removable]`;
+                                lines[i] = `${lines[i]} -- [TIER 2: Join to '${rj.joinedTable}' in '${rj.ownerCTE}' produces no output columns]`;
                                 changesCount++;
                             }
                         }
@@ -2631,8 +2523,7 @@ document.addEventListener('DOMContentLoaded', () => {
                 });
 
                 if (changesCount === 0) {
-                    changesCount = 1;
-                    lines.unshift("-- [TIER 2 AUDIT: Scan Consolidation Check Completed \u2014 No duplicate overlapping CTE table scans detected]");
+                    lines.unshift('-- [TIER 2: No duplicate base table scans detected]');
                 }
             } else if (tier === 3) {
                 // Tier 3: Dynamic Diamond/Loop Join Detection
@@ -2703,10 +2594,9 @@ document.addEventListener('DOMContentLoaded', () => {
 
                     for (let i = 0; i < lines.length; i++) {
                         const trimmed = lines[i].trim();
-                        if (trimmed.startsWith('--') || trimmed.includes('\u26a0\ufe0f TIER 3')) continue;
+                        if (trimmed.startsWith('--') || trimmed.includes('[TIER 3:')) continue;
                         const joinPattern = new RegExp(`\\bJOIN\\s+(?:[\\w.]*\\.)?${d.table}\\b`, 'i');
                         if (joinPattern.test(trimmed)) {
-                            // Verify we're in the final SELECT block (not inside a CTE)
                             let inFinalBlock = true;
                             for (let k = i - 1; k >= 0; k--) {
                                 const prev = lines[k].trim();
@@ -2720,7 +2610,7 @@ document.addEventListener('DOMContentLoaded', () => {
                                 }
                             }
                             if (inFinalBlock) {
-                                lines[i] = `${lines[i]} -- [\u26a0\ufe0f TIER 3 REDUNDANCY: Diamond/loop join — '${d.table}' is ${viaText}]`;
+                                lines[i] = `${lines[i]} -- [TIER 3: Diamond join — '${d.table}' ${viaText}]`;
                                 changesCount++;
                                 flaggedDiamonds.add(d.table);
                             }
@@ -2729,8 +2619,7 @@ document.addEventListener('DOMContentLoaded', () => {
                 });
 
                 if (changesCount === 0) {
-                    changesCount = 1;
-                    lines.unshift("-- [TIER 3 AUDIT: Diamond Join Check Completed \u2014 No cyclic base table re-joins found in final SELECT block]");
+                    lines.unshift('-- [TIER 3: No diamond joins detected]');
                 }
             }
 
@@ -2764,7 +2653,7 @@ document.addEventListener('DOMContentLoaded', () => {
         const headerText = document.getElementById('opt-query-header-text');
         const outputArea = document.getElementById('opt-query-output');
         if (headerText) {
-            headerText.textContent = `Generated Query (Tier ${tier}: ${tier === 1 ? 'Column Pruning' : (tier === 2 ? 'Scan Consolidation' : 'Diamond Joins')})`;
+            headerText.textContent = `Tier ${tier}: ${tier === 1 ? 'Unused CTE Columns' : (tier === 2 ? 'Duplicate Scans' : 'Diamond Joins')}`;
         }
         if (outputArea) {
             outputArea.value = cachedOptQueries[tier] || '';
@@ -2795,9 +2684,9 @@ document.addEventListener('DOMContentLoaded', () => {
             const badge1 = document.getElementById('badge-tier-1');
             const badge2 = document.getElementById('badge-tier-2');
             const badge3 = document.getElementById('badge-tier-3');
-            if (badge1) badge1.textContent = `${res1.changes} Change${res1.changes === 1 ? '' : 's'}`;
-            if (badge2) badge2.textContent = `${res2.changes} Change${res2.changes === 1 ? '' : 's'}`;
-            if (badge3) badge3.textContent = `${res3.changes} Change${res3.changes === 1 ? '' : 's'}`;
+            if (badge1) badge1.textContent = String(res1.changes);
+            if (badge2) badge2.textContent = String(res2.changes);
+            if (badge3) badge3.textContent = String(res3.changes);
 
             updateOptModalView(1);
             if (optimizeModal) optimizeModal.style.display = 'flex';
@@ -2818,7 +2707,7 @@ document.addEventListener('DOMContentLoaded', () => {
 
     document.querySelectorAll('.opt-tier-card').forEach(card => {
         card.addEventListener('click', () => {
-            const t = parseInt(card.getAttribute('data-tier'));
+            const t = parseInt(card.getAttribute('data-tier'), 10);
             updateOptModalView(t);
         });
     });
@@ -2828,18 +2717,9 @@ document.addEventListener('DOMContentLoaded', () => {
             const outputArea = document.getElementById('opt-query-output');
             if (outputArea && navigator.clipboard) {
                 navigator.clipboard.writeText(outputArea.value).then(() => {
-                    const orig = btnCopyOptQuery.innerHTML;
-                    btnCopyOptQuery.innerHTML = '✅ Copied to Clipboard!';
-                    btnCopyOptQuery.style.background = '#DCFCE7';
-                    btnCopyOptQuery.style.borderColor = '#16A34A';
-                    setTimeout(() => {
-                        btnCopyOptQuery.innerHTML = orig;
-                        btnCopyOptQuery.style.background = '#F1F5F9';
-                        btnCopyOptQuery.style.borderColor = '#94A3B8';
-                    }, 2000);
-                }).catch(err => {
-                    outputArea.select();
-                    document.execCommand('copy');
+                    const orig = btnCopyOptQuery.textContent;
+                    btnCopyOptQuery.textContent = 'Copied';
+                    setTimeout(() => { btnCopyOptQuery.textContent = orig; }, 1500);
                 });
             }
         });
@@ -2852,15 +2732,12 @@ document.addEventListener('DOMContentLoaded', () => {
             if (outputArea && sqlEl) {
                 sqlEl.value = outputArea.value;
                 closeOptimizeModal();
-                runEngineSafe('svg');
-                addDiagnosticLog('info', `Loaded Tier ${currentOptTier} optimized query into editor and rendered diagram.`);
+                runEngineSafe();
             }
         });
     }
 
-    // ============================================================================
-    // TABLE SOURCES REPORT MODAL CONTROLS
-    // ============================================================================
+    // Table Sources Report Modal Controls
     const tableSourcesModal = document.getElementById('table-sources-modal');
     const btnOpenTableSources = document.getElementById('btn-open-table-sources');
     const btnCloseTableSources = document.getElementById('btn-close-table-sources');
@@ -2889,11 +2766,15 @@ document.addEventListener('DOMContentLoaded', () => {
             cachedTableSourcesReport = generateTableSourcesReport(dataForReport, sqlText);
             const reportHTML = renderTableSourcesReportHTML(cachedTableSourcesReport);
 
+            const headerEl = document.getElementById('table-sources-header-text');
+            if (headerEl) headerEl.textContent = 'Table Sources';
+            if (btnCopyTableSources) btnCopyTableSources.style.display = 'inline-block';
+            if (btnExportTableSourcesCSV) btnExportTableSourcesCSV.style.display = 'inline-block';
+
             const contentEl = document.getElementById('table-sources-report-content');
             if (contentEl) contentEl.innerHTML = reportHTML;
 
             if (tableSourcesModal) tableSourcesModal.style.display = 'flex';
-            addDiagnosticLog('info', `Table Sources Report generated: ${cachedTableSourcesReport.summary.totalBaseTables} base tables analyzed.`);
         });
     }
 
@@ -2911,16 +2792,10 @@ document.addEventListener('DOMContentLoaded', () => {
             const plainText = generateTableSourcesPlainText(cachedTableSourcesReport);
             if (navigator.clipboard) {
                 navigator.clipboard.writeText(plainText).then(() => {
-                    const orig = btnCopyTableSources.innerHTML;
-                    btnCopyTableSources.innerHTML = '✅ Copied!';
-                    btnCopyTableSources.style.background = '#DCFCE7';
-                    btnCopyTableSources.style.borderColor = '#16A34A';
-                    setTimeout(() => {
-                        btnCopyTableSources.innerHTML = orig;
-                        btnCopyTableSources.style.background = '#F1F5F9';
-                        btnCopyTableSources.style.borderColor = '#94A3B8';
-                    }, 2000);
-                }).catch(() => {});
+                    const orig = btnCopyTableSources.textContent;
+                    btnCopyTableSources.textContent = 'Copied';
+                    setTimeout(() => { btnCopyTableSources.textContent = orig; }, 1500);
+                });
             }
         });
     }
@@ -2939,93 +2814,48 @@ document.addEventListener('DOMContentLoaded', () => {
             a.click();
             document.body.removeChild(a);
             URL.revokeObjectURL(url);
-            addDiagnosticLog('info', `Exported Table Sources Report as CSV.`);
         });
     }
 
-    // Spotlight Mode Toggle Event
+    // Toolbar Toggles
     const btnToggleSpotlight = document.getElementById('btn-toggle-spotlight');
-    const spotlightStatusEl = document.getElementById('spotlight-status');
     if (btnToggleSpotlight) {
         btnToggleSpotlight.addEventListener('click', () => {
             isSpotlightEnabled = !isSpotlightEnabled;
-            if (isSpotlightEnabled) {
-                if (spotlightStatusEl) {
-                    spotlightStatusEl.textContent = 'ON';
-                    spotlightStatusEl.style.color = '#006644';
-                }
-                btnToggleSpotlight.style.background = '#ECFDF5';
-                btnToggleSpotlight.style.borderColor = '#10B981';
-                addDiagnosticLog('info', 'Spotlight Focus enabled. Hover over any node or arrow to isolate its downstream lineage.');
-            } else {
-                if (spotlightStatusEl) {
-                    spotlightStatusEl.textContent = 'OFF';
-                    spotlightStatusEl.style.color = '#64748B';
-                }
-                btnToggleSpotlight.style.background = '#F8FAFC';
-                btnToggleSpotlight.style.borderColor = '#CBD5E1';
-                addDiagnosticLog('info', 'Spotlight Focus disabled.');
-                if (currentParsedData && currentEngine === 'svg') {
-                    const deactivateFn = () => {
-                        const allNodes = svg.querySelectorAll('.mindmap-node-group');
-                        const allEdges = svg.querySelectorAll('.mindmap-edge-element');
-                        allNodes.forEach(node => { node.style.opacity = '1.0'; node.style.filter = 'none'; });
-                        allEdges.forEach(edge => { edge.style.opacity = '1.0'; edge.style.strokeWidth = (edge.getAttribute('data-orig-stroke-width') || 2) + 'px'; edge.style.filter = 'none'; });
-                    };
-                    deactivateFn();
+            btnToggleSpotlight.classList.toggle('active', isSpotlightEnabled);
+            if (!isSpotlightEnabled) {
+                const cyContainer = document.getElementById('cy-canvas');
+                if (cyContainer) {
+                    cyContainer.querySelectorAll('.mindmap-node-group').forEach(node => {
+                        node.style.opacity = '1.0';
+                        node.style.filter = 'none';
+                    });
+                    cyContainer.querySelectorAll('.mindmap-edge-element').forEach(edge => {
+                        edge.style.opacity = '1.0';
+                        edge.style.strokeWidth = (edge.getAttribute('data-orig-stroke-width') || 2) + 'px';
+                        edge.style.filter = 'none';
+                    });
                 }
             }
         });
     }
 
-    // CTE Joins Toggle Event
     const btnToggleCteJoins = document.getElementById('btn-toggle-cte-joins');
-    const cteJoinsStatusEl = document.getElementById('cte-joins-status');
     if (btnToggleCteJoins) {
         btnToggleCteJoins.addEventListener('click', () => {
             showCteJoins = !showCteJoins;
-            if (showCteJoins) {
-                if (cteJoinsStatusEl) {
-                    cteJoinsStatusEl.textContent = 'ON';
-                    cteJoinsStatusEl.style.color = '#15803D';
-                }
-                btnToggleCteJoins.style.background = '#F0FDF4';
-                btnToggleCteJoins.style.borderColor = '#BBF7D0';
-            } else {
-                if (cteJoinsStatusEl) {
-                    cteJoinsStatusEl.textContent = 'OFF';
-                    cteJoinsStatusEl.style.color = '#64748B';
-                }
-                btnToggleCteJoins.style.background = '#F8FAFC';
-                btnToggleCteJoins.style.borderColor = '#CBD5E1';
-            }
+            btnToggleCteJoins.classList.toggle('active', showCteJoins);
             if (currentParsedData && currentEngine === 'svg') {
                 renderNativeSVGCanvas(currentParsedData, true);
             }
         });
     }
 
-    // Final Joins Toggle Event
     const btnToggleFinalJoins = document.getElementById('btn-toggle-final-joins');
-    const finalJoinsStatusEl = document.getElementById('final-joins-status');
     if (btnToggleFinalJoins) {
         btnToggleFinalJoins.addEventListener('click', () => {
             showFinalJoins = !showFinalJoins;
-            if (showFinalJoins) {
-                if (finalJoinsStatusEl) {
-                    finalJoinsStatusEl.textContent = 'ON';
-                    finalJoinsStatusEl.style.color = '#C2410C';
-                }
-                btnToggleFinalJoins.style.background = '#FFF7ED';
-                btnToggleFinalJoins.style.borderColor = '#FED7AA';
-            } else {
-                if (finalJoinsStatusEl) {
-                    finalJoinsStatusEl.textContent = 'OFF';
-                    finalJoinsStatusEl.style.color = '#64748B';
-                }
-                btnToggleFinalJoins.style.background = '#F8FAFC';
-                btnToggleFinalJoins.style.borderColor = '#CBD5E1';
-            }
+            btnToggleFinalJoins.classList.toggle('active', showFinalJoins);
             if (currentParsedData && currentEngine === 'svg') {
                 renderNativeSVGCanvas(currentParsedData, true);
             }
@@ -3041,9 +2871,9 @@ document.addEventListener('DOMContentLoaded', () => {
         });
     }
 
-    // Panel Resizing Splitters (Left and Right)
+    // Panel Resizing Splitters
     const splitterLeft = document.getElementById('splitter-left');
-    const leftPanel = document.querySelector('.bom-left-panel');
+    const leftPanel = document.querySelector('.left-panel');
     if (splitterLeft && leftPanel) {
         splitterLeft.addEventListener('mousedown', (e) => {
             e.preventDefault();
@@ -3072,7 +2902,7 @@ document.addEventListener('DOMContentLoaded', () => {
     }
 
     const splitterRight = document.getElementById('splitter-right');
-    const rightPanel = document.querySelector('.bom-right-panel');
+    const rightPanel = document.querySelector('.right-panel');
     if (splitterRight && rightPanel) {
         splitterRight.addEventListener('mousedown', (e) => {
             e.preventDefault();
@@ -3100,160 +2930,136 @@ document.addEventListener('DOMContentLoaded', () => {
         });
     }
 
-    // Bulk Script Processing Hooks
-    
+    // Bulk Script Processing
     function showModalReport(title, htmlContent) {
         const modal = document.getElementById('table-sources-modal');
         const header = document.getElementById('table-sources-header-text');
         const content = document.getElementById('table-sources-report-content');
+        if (btnCopyTableSources) btnCopyTableSources.style.display = 'none';
+        if (btnExportTableSourcesCSV) btnExportTableSourcesCSV.style.display = 'none';
         if (modal && header && content) {
-            header.innerHTML = title;
+            header.textContent = title;
             content.innerHTML = htmlContent;
             modal.style.display = 'flex';
         }
     }
 
     function renderDataDictionary(registry) {
-        addDiagnosticLog('info', 'Generating Data Dictionary...');
-        let html = '<div style="font-family: Arial, sans-serif; padding: 10px;">';
-        html += '<p>Generated from SQL comments in the uploaded bulk script.</p>';
-        
+        let html = '<div style="padding: 14px;">';
         Object.keys(registry.tables).sort().forEach(t => {
             const table = registry.tables[t];
-            html += `<div style="margin-bottom: 24px; border: 1px solid #E2E8F0; border-radius: 8px; overflow: hidden;">`;
-            html += `<div style="background: #F8FAFC; padding: 12px 16px; border-bottom: 1px solid #E2E8F0;">`;
-            html += `<h4 style="margin: 0; color: #0F172A; font-size: 16px;">🗄️ ${escapeHTML(table.name)}</h4>`;
+            html += `<div style="margin-bottom: 16px; border: 1px solid #E2E8F0; border-radius: 4px; overflow: hidden;">`;
+            html += `<div style="background: #F8FAFC; padding: 8px 12px; border-bottom: 1px solid #E2E8F0;">`;
+            html += `<strong style="font-family: monospace; color: #0F172A; font-size: 13px;">${escapeHTML(table.name)}</strong>`;
             if (table.description) {
-                html += `<p style="margin: 4px 0 0 0; font-size: 13px; color: #475569;"><em>${escapeHTML(table.description)}</em></p>`;
+                html += `<div style="margin-top: 2px; font-size: 12px; color: #475569;">${escapeHTML(table.description)}</div>`;
             }
             html += `</div>`;
-            
-            html += `<table style="width: 100%; border-collapse: collapse; text-align: left; font-size: 13px;">`;
-            html += `<tr style="background: #F1F5F9; color: #334155;"><th style="padding: 8px 16px; border-bottom: 1px solid #E2E8F0;">Column</th><th style="padding: 8px 16px; border-bottom: 1px solid #E2E8F0;">Data Type</th><th style="padding: 8px 16px; border-bottom: 1px solid #E2E8F0;">Constraints</th></tr>`;
-            
+
+            html += `<table class="bom-table" style="margin-bottom: 0;">`;
+            html += `<tr><th>Column</th><th>Type</th><th>Constraints</th></tr>`;
+
             table.columns.forEach(col => {
                 const constraints = [];
-                if (col.isPK) {
-                    const pkLabel = col.isCompositePK ? 'PK (Composite)' : 'PK';
-                    constraints.push(`<span style="color: #D97706; font-weight: bold;">${pkLabel}</span>`);
-                }
-                if (col.isFK) constraints.push(`<span style="color: #2563EB; font-weight: bold;">FK -> ${escapeHTML(col.references)}</span>`);
-                
+                if (col.isPK) constraints.push(col.isCompositePK ? 'PK (Comp)' : 'PK');
+                if (col.isFK) constraints.push(`FK -> ${escapeHTML(col.references)}`);
+
                 html += `<tr>`;
-                html += `<td style="padding: 8px 16px; border-bottom: 1px solid #F1F5F9; font-weight: bold; color: #0F172A;">${escapeHTML(col.name)}</td>`;
-                html += `<td style="padding: 8px 16px; border-bottom: 1px solid #F1F5F9; color: #475569; font-family: monospace;">${escapeHTML(col.type)}</td>`;
-                html += `<td style="padding: 8px 16px; border-bottom: 1px solid #F1F5F9;">${constraints.join(', ') || '-'}</td>`;
+                html += `<td><strong>${escapeHTML(col.name)}</strong></td>`;
+                html += `<td style="font-family: monospace;">${escapeHTML(col.type)}</td>`;
+                html += `<td>${constraints.join(', ') || '-'}</td>`;
                 html += `</tr>`;
             });
             html += `</table></div>`;
         });
-        
         html += '</div>';
-        showModalReport('📖 Data Dictionary', html);
+        showModalReport('Data Dictionary', html);
     }
 
     function renderImpactAnalysis(registry) {
-        addDiagnosticLog('info', 'Generating Impact Analysis...');
-        
-        // Invert flows: Map Source Table -> Array of Downstream Views/Procs
         const impactMap = {};
         registry.flows.forEach(f => {
             if (!impactMap[f.source]) impactMap[f.source] = [];
             impactMap[f.source].push({ target: f.target, type: f.flowType });
         });
-        
-        let html = '<div style="font-family: Arial, sans-serif; padding: 10px;">';
-        html += '<p>Identifies downstream views and procedures that will be affected if a source table schema is altered.</p>';
-        
+
+        let html = '<div style="padding: 14px;">';
         const sortedSources = Object.keys(impactMap).sort((a, b) => impactMap[b].length - impactMap[a].length);
-        
+
         if (sortedSources.length === 0) {
-            html += '<p>No data flows detected.</p>';
+            html += '<p style="color: #64748B;">No downstream dependencies detected.</p>';
         } else {
-            html += `<table style="width: 100%; border-collapse: collapse; text-align: left; font-size: 14px;">`;
-            html += `<tr style="background: #F1F5F9; color: #334155;"><th style="padding: 10px; border-bottom: 2px solid #E2E8F0;">Source Table</th><th style="padding: 10px; border-bottom: 2px solid #E2E8F0;">Impact Score</th><th style="padding: 10px; border-bottom: 2px solid #E2E8F0;">Downstream Dependencies</th></tr>`;
-            
+            html += `<table class="bom-table">`;
+            html += `<tr><th>Source</th><th>Dependents</th><th>Downstream Objects</th></tr>`;
+
             sortedSources.forEach(src => {
                 const targets = impactMap[src];
-                const score = targets.length;
-                let severityColor = '#22C55E';
-                if (score > 5) severityColor = '#EAB308';
-                if (score > 10) severityColor = '#EF4444';
-                
                 html += `<tr>`;
-                html += `<td style="padding: 10px; border-bottom: 1px solid #E2E8F0; font-weight: bold; color: #0F172A;">🗄️ ${escapeHTML(src)}</td>`;
-                html += `<td style="padding: 10px; border-bottom: 1px solid #E2E8F0;"><span style="background: ${severityColor}; color: white; padding: 2px 8px; border-radius: 12px; font-weight: bold;">${score}</span></td>`;
-                html += `<td style="padding: 10px; border-bottom: 1px solid #E2E8F0; color: #475569;">`;
+                html += `<td><strong>${escapeHTML(src)}</strong></td>`;
+                html += `<td>${targets.length}</td>`;
+                html += `<td>`;
                 targets.forEach(t => {
-                    html += `<div style="margin-bottom: 4px;">• ${escapeHTML(t.target)} <span style="font-size: 11px; color: #94A3B8;">(${escapeHTML(t.type)})</span></div>`;
+                    html += `<div>${escapeHTML(t.target)} <span style="font-size: 11px; color: #64748B;">(${escapeHTML(t.type)})</span></div>`;
                 });
                 html += `</td>`;
                 html += `</tr>`;
             });
             html += `</table>`;
         }
-        
         html += '</div>';
-        showModalReport('💥 Dependency Impact Analysis', html);
+        showModalReport('Impact Analysis', html);
     }
 
     function renderExplorerTree(registry, filterText = '') {
         const tree = document.getElementById('explorer-tree');
         if (!tree) return;
-        
+
         let html = '';
         const filter = filterText.toLowerCase();
 
-        const renderSection = (title, items, icon) => {
+        const renderSection = (title, items) => {
+            if (!items) return '';
             const filtered = Object.values(items).filter(item => item.name.toLowerCase().includes(filter));
             if (filtered.length === 0) return '';
-            
-            let secHTML = `<div style="font-weight: bold; margin-top: 10px; color: #475569;">${title} (${filtered.length})</div>`;
+
+            let secHTML = `<div class="explorer-section-header">${title} (${filtered.length})</div>`;
             filtered.forEach(item => {
-                secHTML += `
-                    <div class="explorer-item" data-type="${item.type}" data-name="${escapeHTML(item.name)}" style="padding: 6px; cursor: pointer; border-bottom: 1px solid #F1F5F9; display: flex; align-items: center; gap: 8px;">
-                        <span>${icon}</span>
-                        <span style="font-family: monospace; font-size: 13px; color: #0F172A;">${escapeHTML(item.name)}</span>
-                    </div>
-                `;
+                secHTML += `<div class="explorer-item" data-type="${escapeHTML(item.type || 'table')}" data-name="${escapeHTML(item.name)}">${escapeHTML(item.name)}</div>`;
             });
             return secHTML;
         };
 
-        html += renderSection('Tables', registry.tables, '🗄️');
-        html += renderSection('Views', registry.views, '👁️');
-        html += renderSection('Stored Procedures', registry.procedures, '⚙️');
+        html += renderSection('Tables', registry.tables);
+        html += renderSection('Views', registry.views);
+        html += renderSection('Procedures', registry.procedures);
+        html += renderSection('Functions', registry.functions);
 
-        if (!html) html = '<div style="color: #94A3B8; font-style: italic;">No objects found.</div>';
+        if (!html) html = '<div style="color: #94A3B8; padding: 6px;">No matching objects.</div>';
         tree.innerHTML = html;
 
-        // Add click events
         tree.querySelectorAll('.explorer-item').forEach(el => {
             el.addEventListener('click', () => {
-                // Remove active class from all
-                tree.querySelectorAll('.explorer-item').forEach(e => e.style.background = 'transparent');
-                el.style.background = '#E0F2FE';
-                
+                tree.querySelectorAll('.explorer-item').forEach(e => e.classList.remove('selected'));
+                el.classList.add('selected');
+
                 const type = el.getAttribute('data-type');
                 const name = el.getAttribute('data-name');
-                addDiagnosticLog('info', `Selected ${type}: ${name}. Rendering diagram...`);
-                
+
                 let dataToRender = null;
                 if (type === 'view' && registry.views[name]) {
                     dataToRender = registry.views[name].parsedData;
                 } else if (type === 'procedure' && registry.procedures[name]) {
                     dataToRender = registry.procedures[name].parsedData;
+                } else if (type === 'function' && registry.functions && registry.functions[name]) {
+                    dataToRender = registry.functions[name].parsedData;
                 }
 
                 if (dataToRender) {
-                    currentParsedData = dataToRender;
-                    // Ensure the empty state is hidden
-                    const emptyState = document.getElementById('canvas-empty-state');
-                    if (emptyState) emptyState.style.display = 'none';
-                    
-                    renderNativeSVGCanvas(currentParsedData, true);
-                } else {
-                    addDiagnosticLog('info', `No detailed diagram available for ${type} ${name} yet (Base table).`);
+                    persistentNodePositions = {};
+                    renderMindMap(dataToRender, false);
+                    setStatus('');
+                } else if (registry.tables[name]) {
+                    populateNodeInspector(Object.assign({ type: 'table' }, registry.tables[name]), name);
                 }
             });
         });
@@ -3261,61 +3067,55 @@ document.addEventListener('DOMContentLoaded', () => {
 
     function handleBulkFileUpload(file) {
         if (!file || !file.name.endsWith('.sql')) {
-            alert('Please select a valid .sql file.');
+            setStatus('Select a .sql file.', 'error');
             return;
         }
 
         const reader = new FileReader();
         reader.onload = (e) => {
             const fileContent = e.target.result;
-            addDiagnosticLog('info', `Loaded bulk script file: ${file.name} (${Math.round(file.size / 1024)} KB). Processing...`);
-            
             try {
                 const statements = SQLMindMapParser.splitBulkScript ? SQLMindMapParser.splitBulkScript(fileContent) : [];
-                addDiagnosticLog('success', `Found ${statements.length} SQL statements. Parsing objects...`);
-                
                 const registry = SQLMindMapParser.processBulkScript(statements);
                 currentBulkRegistry = registry;
-                addDiagnosticLog('success', `Bulk Parse Complete: ${Object.keys(registry.tables).length} Tables, ${Object.keys(registry.views).length} Views, ${Object.keys(registry.procedures).length} Procedures.`);
-                
+                setStatus(`${file.name}: ${Object.keys(registry.tables).length} tables, ${Object.keys(registry.views).length} views, ${Object.keys(registry.procedures).length} procedures`);
+
                 const explorerSidebar = document.getElementById('bulk-explorer-sidebar');
                 if (explorerSidebar) {
                     explorerSidebar.style.display = 'flex';
-                    
-                    // Inject action buttons at the top if they don't exist
+
                     let actionArea = document.getElementById('bulk-action-area');
                     let btnDict = document.getElementById('bulk-btn-dict');
                     let btnImpact = document.getElementById('bulk-btn-impact');
                     if (!actionArea) {
                         actionArea = document.createElement('div');
                         actionArea.id = 'bulk-action-area';
-                        actionArea.style.cssText = 'display: flex; gap: 8px; margin-bottom: 10px; flex-wrap: wrap;';
-                        
+                        actionArea.style.cssText = 'display: flex; gap: 6px; margin-bottom: 8px;';
+
                         btnDict = document.createElement('button');
                         btnDict.id = 'bulk-btn-dict';
                         btnDict.type = 'button';
-                        btnDict.className = 'bom-btn bom-btn-sm';
-                        btnDict.style.cssText = 'flex: 1; background: #FFFBEB; color: #B45309; border: 1px solid #FDE68A;';
-                        btnDict.innerHTML = '📖 Data Dictionary';
-                        
+                        btnDict.className = 'toolbar-btn';
+                        btnDict.style.flex = '1';
+                        btnDict.textContent = 'Data Dictionary';
+
                         btnImpact = document.createElement('button');
                         btnImpact.id = 'bulk-btn-impact';
                         btnImpact.type = 'button';
-                        btnImpact.className = 'bom-btn bom-btn-sm';
-                        btnImpact.style.cssText = 'flex: 1; background: #FEE2E2; color: #B91C1C; border: 1px solid #FECACA;';
-                        btnImpact.innerHTML = '💥 Impact Analysis';
-                        
+                        btnImpact.className = 'toolbar-btn';
+                        btnImpact.style.flex = '1';
+                        btnImpact.textContent = 'Impact Analysis';
+
                         actionArea.appendChild(btnDict);
                         actionArea.appendChild(btnImpact);
-                        
-                        // insert after the search input
+
                         const searchInput = document.getElementById('bulk-search');
                         searchInput.parentNode.insertBefore(actionArea, searchInput.nextSibling);
                     }
                     if (btnDict) btnDict.onclick = () => renderDataDictionary(currentBulkRegistry);
                     if (btnImpact) btnImpact.onclick = () => renderImpactAnalysis(currentBulkRegistry);
                 }
-                
+
                 renderExplorerTree(currentBulkRegistry);
 
                 const searchInput = document.getElementById('bulk-search');
@@ -3324,19 +3124,17 @@ document.addEventListener('DOMContentLoaded', () => {
                         renderExplorerTree(currentBulkRegistry, ev.target.value);
                     };
                 }
-                
             } catch (err) {
-                addDiagnosticLog('error', `Bulk Processing Error: ${err.message}`, err);
-                alert(`Error processing file: ${err.message}`);
+                setStatus(`Bulk parse error: ${err.message}`, 'error');
             }
         };
         reader.onerror = () => {
-            alert('Failed to read file.');
+            setStatus('Failed to read file.', 'error');
         };
         reader.readAsText(file);
     }
 
-    // Mode Toggle Logic
+    // Mode Toggle
     const btnModeSingle = document.getElementById('btn-mode-single');
     const btnModeBulk = document.getElementById('btn-mode-bulk');
     const singleQueryContainer = document.getElementById('single-query-container');
@@ -3345,56 +3143,37 @@ document.addEventListener('DOMContentLoaded', () => {
     if (btnModeSingle && btnModeBulk) {
         btnModeSingle.addEventListener('click', () => {
             btnModeSingle.classList.add('active');
-            btnModeSingle.style.background = '#FFF';
-            btnModeSingle.style.color = '#0F172A';
-            btnModeSingle.style.boxShadow = '0 1px 3px rgba(0,0,0,0.1)';
-            
             btnModeBulk.classList.remove('active');
-            btnModeBulk.style.background = 'transparent';
-            btnModeBulk.style.color = '#64748B';
-            btnModeBulk.style.boxShadow = 'none';
-
-            singleQueryContainer.style.display = 'block';
+            singleQueryContainer.style.display = 'flex';
             bulkDatabaseContainer.style.display = 'none';
         });
 
         btnModeBulk.addEventListener('click', () => {
             btnModeBulk.classList.add('active');
-            btnModeBulk.style.background = '#FFF';
-            btnModeBulk.style.color = '#0F172A';
-            btnModeBulk.style.boxShadow = '0 1px 3px rgba(0,0,0,0.1)';
-            
             btnModeSingle.classList.remove('active');
-            btnModeSingle.style.background = 'transparent';
-            btnModeSingle.style.color = '#64748B';
-            btnModeSingle.style.boxShadow = 'none';
-
             singleQueryContainer.style.display = 'none';
             bulkDatabaseContainer.style.display = 'flex';
         });
     }
 
-    // Bulk File Upload Zone Logic
+    // Bulk File Upload Zone
     const bulkUploadZone = document.getElementById('bulk-upload-zone');
     const bulkFileInput = document.getElementById('bulk-file-input');
-    
+
     if (bulkUploadZone && bulkFileInput) {
         bulkUploadZone.addEventListener('click', () => bulkFileInput.click());
-        
+
         bulkUploadZone.addEventListener('dragover', (e) => {
             e.preventDefault();
-            bulkUploadZone.style.background = '#F1F5F9';
-            bulkUploadZone.style.borderColor = '#3B82F6';
+            bulkUploadZone.style.borderColor = '#1D4ED8';
         });
-        
+
         bulkUploadZone.addEventListener('dragleave', () => {
-            bulkUploadZone.style.background = '#F8FAFC';
             bulkUploadZone.style.borderColor = '#94A3B8';
         });
-        
+
         bulkUploadZone.addEventListener('drop', (e) => {
             e.preventDefault();
-            bulkUploadZone.style.background = '#F8FAFC';
             bulkUploadZone.style.borderColor = '#94A3B8';
             if (e.dataTransfer.files && e.dataTransfer.files.length > 0) {
                 handleBulkFileUpload(e.dataTransfer.files[0]);
@@ -3408,60 +3187,84 @@ document.addEventListener('DOMContentLoaded', () => {
         });
     }
 
-    // Auto-load initial example cleanly using Native SVG Engine by default
+    // Native SVG & PNG Export
+    function serializeDiagramSVG() {
+        const svgEl = document.querySelector('#cy-canvas svg');
+        const viewport = document.getElementById('svg-viewport-group');
+        if (!svgEl || !viewport) return null;
+
+        const bbox = viewport.getBBox();
+        const pad = 32;
+        const width = Math.max(400, Math.ceil(bbox.width + pad * 2));
+        const height = Math.max(300, Math.ceil(bbox.height + pad * 2));
+
+        const clone = svgEl.cloneNode(true);
+        clone.setAttribute('xmlns', 'http://www.w3.org/2000/svg');
+        clone.setAttribute('width', String(width));
+        clone.setAttribute('height', String(height));
+        clone.setAttribute('viewBox', `${bbox.x - pad} ${bbox.y - pad} ${width} ${height}`);
+
+        const cloneVp = clone.querySelector('#svg-viewport-group');
+        if (cloneVp) cloneVp.removeAttribute('transform');
+
+        const bg = document.createElementNS('http://www.w3.org/2000/svg', 'rect');
+        bg.setAttribute('x', String(bbox.x - pad));
+        bg.setAttribute('y', String(bbox.y - pad));
+        bg.setAttribute('width', String(width));
+        bg.setAttribute('height', String(height));
+        bg.setAttribute('fill', '#FFFFFF');
+        clone.insertBefore(bg, clone.firstChild);
+
+        const serializer = new XMLSerializer();
+        return { svgString: serializer.serializeToString(clone), width, height };
+    }
+
+    const btnExportSvg = document.getElementById('btn-export-svg');
+    if (btnExportSvg) {
+        btnExportSvg.addEventListener('click', () => {
+            const exported = serializeDiagramSVG();
+            if (!exported) return;
+            const blob = new Blob([exported.svgString], { type: 'image/svg+xml;charset=utf-8' });
+            const url = URL.createObjectURL(blob);
+            const a = document.createElement('a');
+            a.href = url;
+            a.download = 'sql-mind-map.svg';
+            a.click();
+            URL.revokeObjectURL(url);
+        });
+    }
+
+    const btnExportPng = document.getElementById('btn-export-png');
+    if (btnExportPng) {
+        btnExportPng.addEventListener('click', () => {
+            const exported = serializeDiagramSVG();
+            if (!exported) return;
+            const blob = new Blob([exported.svgString], { type: 'image/svg+xml;charset=utf-8' });
+            const url = URL.createObjectURL(blob);
+            const img = new Image();
+            img.onload = () => {
+                const scale = 2;
+                const canvas = document.createElement('canvas');
+                canvas.width = exported.width * scale;
+                canvas.height = exported.height * scale;
+                const ctx = canvas.getContext('2d');
+                ctx.scale(scale, scale);
+                ctx.drawImage(img, 0, 0);
+                URL.revokeObjectURL(url);
+                const a = document.createElement('a');
+                a.href = canvas.toDataURL('image/png');
+                a.download = 'sql-mind-map.png';
+                a.click();
+            };
+            img.src = url;
+        });
+    }
+
+    // Initial render
     const ddlInput = document.getElementById('ddl-input');
     const sqlInput = document.getElementById('sql-input');
     if (ddlInput) ddlInput.value = BOM_EXAMPLE_DDL.trim();
     if (sqlInput) sqlInput.value = BOM_EXAMPLE_SQL.trim();
     persistentNodePositions = {};
-    runEngineSafe('svg');
+    runEngineSafe();
 });
-
-
-    const btnExportPng = document.getElementById('btn-export-png');
-    const btnExportSvg = document.getElementById('btn-export-svg');
-
-    if (btnExportPng) {
-        btnExportPng.addEventListener('click', () => {
-            if (!cyInstance) {
-                alert('Please generate a mind map first!');
-                return;
-            }
-            try {
-                const png64 = cyInstance.png({ bg: '#F8FAFC', full: true, scale: 2 });
-                const a = document.createElement('a');
-                a.href = png64;
-                a.download = 'sql-mind-map.png';
-                a.click();
-            } catch (err) {
-                console.error('PNG Export failed:', err);
-                alert('Failed to export PNG.');
-            }
-        });
-    }
-
-    if (btnExportSvg) {
-        btnExportSvg.addEventListener('click', () => {
-            if (!cyInstance) {
-                alert('Please generate a mind map first!');
-                return;
-            }
-            try {
-                if (typeof cyInstance.svg !== 'function') {
-                    alert('SVG export is not supported. cytoscape-svg plugin might be missing.');
-                    return;
-                }
-                const svgStr = cyInstance.svg({ scale: 1, full: true, bg: '#F8FAFC' });
-                const blob = new Blob([svgStr], { type: 'image/svg+xml;charset=utf-8' });
-                const url = URL.createObjectURL(blob);
-                const a = document.createElement('a');
-                a.href = url;
-                a.download = 'sql-mind-map.svg';
-                a.click();
-                URL.revokeObjectURL(url);
-            } catch (err) {
-                console.error('SVG Export failed:', err);
-                alert('Failed to export SVG.');
-            }
-        });
-    }

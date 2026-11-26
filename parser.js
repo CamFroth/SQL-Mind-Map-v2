@@ -1,4 +1,4 @@
-// parser.js - SQL Mind Map Parser Engine
+// parser.js - SQL Mind Map T-SQL & ANSI SQL Parser Engine
 
 const SQLMindMapParser = {
     // -------------------------------------------------------------------------
@@ -11,17 +11,19 @@ const SQLMindMapParser = {
 
         const KEYWORDS = new Set([
             'SELECT', 'FROM', 'WHERE', 'GROUP', 'ORDER', 'BY', 'HAVING', 'LIMIT',
-            'OFFSET', 'FETCH', 'NEXT', 'TOP', 'DISTINCT', 'ALL', 'INTO', 'AS',
-            'WITH', 'RECURSIVE', 'UNION', 'INTERSECT', 'EXCEPT', 'JOIN', 'INNER',
-            'LEFT', 'RIGHT', 'FULL', 'OUTER', 'CROSS', 'NATURAL', 'APPLY', 'ON',
-            'USING', 'INSERT', 'UPDATE', 'DELETE', 'MERGE', 'MATCHED', 'VALUES',
-            'SET', 'CREATE', 'ALTER', 'DROP', 'TABLE', 'VIEW', 'PROCEDURE', 'PROC',
-            'FUNCTION', 'INDEX', 'CONSTRAINT', 'PRIMARY', 'FOREIGN', 'KEY',
-            'REFERENCES', 'UNIQUE', 'CHECK', 'DEFAULT', 'IDENTITY', 'CLUSTERED',
-            'NONCLUSTERED', 'IF', 'BEGIN', 'END', 'GO', 'EXEC', 'EXECUTE',
-            'RETURN', 'RETURNS', 'DECLARE', 'CASE', 'WHEN', 'THEN', 'ELSE',
-            'OVER', 'PARTITION', 'AND', 'OR', 'NOT', 'IN', 'IS', 'NULL', 'LIKE',
-            'BETWEEN', 'EXISTS', 'CAST', 'CONVERT', 'COALESCE', 'ROW_NUMBER',
+            'OFFSET', 'FETCH', 'NEXT', 'TOP', 'PERCENT', 'TIES', 'DISTINCT', 'ALL',
+            'INTO', 'AS', 'WITH', 'RECURSIVE', 'UNION', 'INTERSECT', 'EXCEPT',
+            'JOIN', 'INNER', 'LEFT', 'RIGHT', 'FULL', 'OUTER', 'CROSS', 'NATURAL',
+            'APPLY', 'PIVOT', 'UNPIVOT', 'ON', 'USING', 'INSERT', 'UPDATE', 'DELETE',
+            'MERGE', 'MATCHED', 'VALUES', 'OUTPUT', 'SET', 'CREATE', 'ALTER', 'DROP',
+            'TRUNCATE', 'TABLE', 'VIEW', 'PROCEDURE', 'PROC', 'FUNCTION', 'INDEX',
+            'CONSTRAINT', 'PRIMARY', 'FOREIGN', 'KEY', 'REFERENCES', 'UNIQUE',
+            'CHECK', 'DEFAULT', 'IDENTITY', 'CLUSTERED', 'NONCLUSTERED', 'PERSISTED',
+            'IF', 'ELSE', 'BEGIN', 'END', 'TRY', 'CATCH', 'TRAN', 'TRANSACTION',
+            'COMMIT', 'ROLLBACK', 'DISTRIBUTED', 'GO', 'EXEC', 'EXECUTE', 'RETURN',
+            'RETURNS', 'DECLARE', 'CASE', 'WHEN', 'THEN', 'OVER', 'PARTITION',
+            'AND', 'OR', 'NOT', 'IN', 'IS', 'NULL', 'LIKE', 'BETWEEN', 'EXISTS',
+            'CAST', 'CONVERT', 'TRY_CAST', 'TRY_CONVERT', 'COALESCE', 'ROW_NUMBER',
             'RANK', 'DENSE_RANK', 'NTILE', 'COUNT', 'SUM', 'AVG', 'MIN', 'MAX',
             'SCHEMABINDING'
         ]);
@@ -47,12 +49,22 @@ const SQLMindMapParser = {
                 continue;
             }
 
-            // Block comment (/* ... */)
+            // Nested-aware block comment (/* ... /* ... */ ... */) supported by T-SQL
             if (char === '/' && nextChar === '*') {
                 let start = i;
+                let depth = 1;
                 i += 2;
-                while (i < length && !(sqlText[i] === '*' && sqlText[i + 1] === '/')) i++;
-                if (i < length) i += 2; // consume */
+                while (i < length && depth > 0) {
+                    if (sqlText[i] === '/' && sqlText[i + 1] === '*') {
+                        depth++;
+                        i += 2;
+                    } else if (sqlText[i] === '*' && sqlText[i + 1] === '/') {
+                        depth--;
+                        i += 2;
+                    } else {
+                        i++;
+                    }
+                }
                 tokens.push({ type: 'COMMENT', value: sqlText.substring(start, i), start, end: i });
                 continue;
             }
@@ -60,15 +72,15 @@ const SQLMindMapParser = {
             // String literal: '...' or N'...' with '' escape
             if (char === "'" || ((char === 'N' || char === 'n') && nextChar === "'")) {
                 let start = i;
-                if (char === 'N' || char === 'n') i++; // consume N prefix
-                i++; // consume opening quote
+                if (char === 'N' || char === 'n') i++;
+                i++;
                 while (i < length) {
                     if (sqlText[i] === "'") {
                         if (sqlText[i + 1] === "'") {
-                            i += 2; // escaped quote ''
+                            i += 2;
                             continue;
                         }
-                        i++; // closing quote
+                        i++;
                         break;
                     }
                     i++;
@@ -89,7 +101,7 @@ const SQLMindMapParser = {
                             i += 2;
                             continue;
                         }
-                        i++; // closing bracket
+                        i++;
                         break;
                     }
                     inner += sqlText[i];
@@ -99,6 +111,7 @@ const SQLMindMapParser = {
                     type: 'IDENTIFIER',
                     value: sqlText.substring(start, i),
                     cleanValue: inner,
+                    quoted: true,
                     start,
                     end: i
                 });
@@ -127,6 +140,7 @@ const SQLMindMapParser = {
                     type: 'IDENTIFIER',
                     value: sqlText.substring(start, i),
                     cleanValue: inner,
+                    quoted: true,
                     start,
                     end: i
                 });
@@ -155,14 +169,14 @@ const SQLMindMapParser = {
                     type: 'IDENTIFIER',
                     value: sqlText.substring(start, i),
                     cleanValue: inner,
+                    quoted: true,
                     start,
                     end: i
                 });
                 continue;
             }
 
-            // Numbers: integer, decimal, exponential e.g. 100, 3.14, 1e-5
-            // But be careful: '.' alone is OPERATOR '.'
+            // Numbers: integer, decimal, exponential
             if (/\d/.test(char) || (char === '.' && /\d/.test(nextChar))) {
                 let start = i;
                 let hasDot = false;
@@ -172,7 +186,7 @@ const SQLMindMapParser = {
                 }
                 while (i < length && /\d/.test(sqlText[i])) i++;
                 if (!hasDot && i < length && sqlText[i] === '.' && /\d/.test(sqlText[i + 1])) {
-                    i++; // consume .
+                    i++;
                     while (i < length && /\d/.test(sqlText[i])) i++;
                 }
                 if (i < length && (sqlText[i] === 'e' || sqlText[i] === 'E')) {
@@ -182,7 +196,7 @@ const SQLMindMapParser = {
                     if (i < length && /\d/.test(sqlText[i])) {
                         while (i < length && /\d/.test(sqlText[i])) i++;
                     } else {
-                        i = ePos; // rollback exponential if invalid
+                        i = ePos;
                     }
                 }
                 tokens.push({ type: 'NUMBER', value: sqlText.substring(start, i), start, end: i });
@@ -198,14 +212,14 @@ const SQLMindMapParser = {
 
             // Multi-character operators
             const twoChar = char + nextChar;
-            if (['<>', '!=', '<=', '>=', ':=', '::', '||'].includes(twoChar)) {
+            if (['<>', '!=', '<=', '>=', ':=', '::', '||', '+=', '-=', '*=', '/='].includes(twoChar)) {
                 tokens.push({ type: 'OPERATOR', value: twoChar, start: i, end: i + 2 });
                 i += 2;
                 continue;
             }
 
-            // Identifiers / Keywords / Operators
-            const identMatch = sqlText.substring(i).match(/^[a-zA-Z_#@][a-zA-Z0-9_#@]*/);
+            // Identifiers / Keywords (supports T-SQL #temp, ##global_temp, @var, @@sysvar, $partition)
+            const identMatch = sqlText.substring(i).match(/^[a-zA-Z_#@$][a-zA-Z0-9_#@$]*/);
             if (identMatch) {
                 const val = identMatch[0];
                 const upperVal = val.toUpperCase();
@@ -228,6 +242,24 @@ const SQLMindMapParser = {
         return tokens;
     },
 
+    stripCommentsSafe(sqlText) {
+        if (!sqlText) return '';
+        return this.tokenizeSQL(sqlText)
+            .filter(t => t.type !== 'COMMENT')
+            .map(t => t.original || t.value)
+            .join('');
+    },
+
+    // Check whether a BEGIN keyword opens a BEGIN...END compound block (vs BEGIN TRAN / DIALOG / CONVERSATION)
+    _isNonBlockBeginAfter(tokens, beginIdx) {
+        let k = beginIdx + 1;
+        while (k < tokens.length && (tokens[k].type === 'WHITESPACE' || tokens[k].type === 'COMMENT')) k++;
+        if (k >= tokens.length) return false;
+        if (tokens[k].type === 'PUNCTUATION' && tokens[k].value === ';') return true;
+        const nextUpper = (tokens[k].value || '').toUpperCase();
+        return ['TRAN', 'TRANSACTION', 'DISTRIBUTED', 'DIALOG', 'CONVERSATION', 'WORK'].includes(nextUpper);
+    },
+
     // -------------------------------------------------------------------------
     // 2. Script & Statement Splitting
     // -------------------------------------------------------------------------
@@ -240,7 +272,7 @@ const SQLMindMapParser = {
         let inBracket = false;
         let inQuotedIdent = false;
         let inLineComment = false;
-        let inBlockComment = false;
+        let blockCommentDepth = 0;
         let parenDepth = 0;
         let beginDepth = 0;
         let caseDepth = 0;
@@ -252,7 +284,6 @@ const SQLMindMapParser = {
             const char = bulkText[i];
             const nextChar = bulkText[i + 1] || '';
 
-            // Handle strings
             if (inString) {
                 currentStmt += char;
                 if (char === "'") {
@@ -267,7 +298,6 @@ const SQLMindMapParser = {
                 continue;
             }
 
-            // Handle bracketed identifiers [O'Brien]
             if (inBracket) {
                 currentStmt += char;
                 if (char === ']') {
@@ -282,7 +312,6 @@ const SQLMindMapParser = {
                 continue;
             }
 
-            // Handle quoted identifier "table"
             if (inQuotedIdent) {
                 currentStmt += char;
                 if (char === '"') {
@@ -297,7 +326,6 @@ const SQLMindMapParser = {
                 continue;
             }
 
-            // Handle comments
             if (inLineComment) {
                 currentStmt += char;
                 if (char === '\n') inLineComment = false;
@@ -305,19 +333,24 @@ const SQLMindMapParser = {
                 continue;
             }
 
-            if (inBlockComment) {
-                currentStmt += char;
-                if (char === '*' && nextChar === '/') {
-                    currentStmt += '/';
+            if (blockCommentDepth > 0) {
+                if (char === '/' && nextChar === '*') {
+                    currentStmt += '/*';
+                    blockCommentDepth++;
                     i += 2;
-                    inBlockComment = false;
                     continue;
                 }
+                if (char === '*' && nextChar === '/') {
+                    currentStmt += '*/';
+                    blockCommentDepth--;
+                    i += 2;
+                    continue;
+                }
+                currentStmt += char;
                 i++;
                 continue;
             }
 
-            // Entering comments/strings/brackets
             if (char === '-' && nextChar === '-') {
                 inLineComment = true;
                 currentStmt += char + nextChar;
@@ -326,10 +359,20 @@ const SQLMindMapParser = {
             }
 
             if (char === '/' && nextChar === '*') {
-                inBlockComment = true;
+                blockCommentDepth = 1;
                 currentStmt += char + nextChar;
                 i += 2;
                 continue;
+            }
+
+            if ((char === 'N' || char === 'n') && nextChar === "'") {
+                const prev = i > 0 ? bulkText[i - 1] : ' ';
+                if (!/[a-zA-Z0-9_#@$]/.test(prev)) {
+                    inString = true;
+                    currentStmt += char + nextChar;
+                    i += 2;
+                    continue;
+                }
             }
 
             if (char === "'") {
@@ -353,44 +396,51 @@ const SQLMindMapParser = {
                 continue;
             }
 
-            // Parentheses depth
             if (char === '(') parenDepth++;
             if (char === ')' && parenDepth > 0) parenDepth--;
 
             // Check for GO batch separator on its own line
-            // Check if at start of line or after newline
             const isStartOfLine = (i === 0 || bulkText[i - 1] === '\n' || bulkText[i - 1] === '\r');
-            if (isStartOfLine && (char === 'G' || char === 'g') && (nextChar === 'O' || nextChar === 'o')) {
-                // Check if followed by optional whitespace / count then end of line
-                let j = i + 2;
-                while (j < len && (bulkText[j] === ' ' || bulkText[j] === '\t')) j++;
-                // Optional integer repeat count
-                while (j < len && /\d/.test(bulkText[j])) j++;
-                while (j < len && (bulkText[j] === ' ' || bulkText[j] === '\t')) j++;
-                if (j >= len || bulkText[j] === '\r' || bulkText[j] === '\n') {
-                    // Valid GO separator
-                    if (currentStmt.trim()) statements.push(currentStmt.trim());
-                    currentStmt = '';
-                    i = j;
-                    while (i < len && (bulkText[i] === '\r' || bulkText[i] === '\n')) i++;
-                    parenDepth = 0;
-                    beginDepth = 0;
-                    caseDepth = 0;
-                    continue;
+            if (isStartOfLine) {
+                let lineIdx = i;
+                while (lineIdx < len && (bulkText[lineIdx] === ' ' || bulkText[lineIdx] === '\t')) lineIdx++;
+                if ((bulkText[lineIdx] === 'G' || bulkText[lineIdx] === 'g') &&
+                    (bulkText[lineIdx + 1] === 'O' || bulkText[lineIdx + 1] === 'o')) {
+                    let j = lineIdx + 2;
+                    while (j < len && (bulkText[j] === ' ' || bulkText[j] === '\t')) j++;
+                    while (j < len && /\d/.test(bulkText[j])) j++;
+                    while (j < len && (bulkText[j] === ' ' || bulkText[j] === '\t')) j++;
+                    if (j >= len || bulkText[j] === '\r' || bulkText[j] === '\n' || (bulkText[j] === '-' && bulkText[j + 1] === '-')) {
+                        if (j < len && bulkText[j] === '-') {
+                            while (j < len && bulkText[j] !== '\r' && bulkText[j] !== '\n') j++;
+                        }
+                        if (currentStmt.trim()) statements.push(currentStmt.trim());
+                        currentStmt = '';
+                        i = j;
+                        while (i < len && (bulkText[i] === '\r' || bulkText[i] === '\n')) i++;
+                        parenDepth = 0;
+                        beginDepth = 0;
+                        caseDepth = 0;
+                        continue;
+                    }
                 }
             }
 
-            // Track block BEGIN / CASE / END when not in parens
-            if (parenDepth === 0) {
-                const sub = bulkText.substring(i);
-                const wordMatch = sub.match(/^[a-zA-Z_]+/);
-                if (wordMatch) {
-                    const word = wordMatch[0].toUpperCase();
-                    const prevChar = i > 0 ? bulkText[i - 1] : ' ';
-                    const isWordBoundaryBefore = /[\s(),;]/.test(prevChar);
-                    if (isWordBoundaryBefore) {
+            // Track BEGIN...END and CASE...END at parenDepth 0
+            if (parenDepth === 0 && /[a-zA-Z_]/.test(char)) {
+                const prevChar = i > 0 ? bulkText[i - 1] : ' ';
+                if (!/[a-zA-Z0-9_#@$]/.test(prevChar)) {
+                    const wordMatch = bulkText.substring(i).match(/^[a-zA-Z_]+/);
+                    if (wordMatch) {
+                        const word = wordMatch[0].toUpperCase();
                         if (word === 'BEGIN') {
-                            beginDepth++;
+                            // Peek next word to exclude BEGIN TRAN[SACTION] / DISTRIBUTED / DIALOG / CONVERSATION / WORK / ;
+                            const afterBegin = bulkText.substring(i + wordMatch[0].length);
+                            const nextTokenMatch = afterBegin.match(/^(?:\s|--[^\r\n]*|\/\*[\s\S]*?\*\/)*(;|[a-zA-Z_]+)/);
+                            const nextWord = nextTokenMatch ? nextTokenMatch[1].toUpperCase() : '';
+                            if (![';', 'TRAN', 'TRANSACTION', 'DISTRIBUTED', 'DIALOG', 'CONVERSATION', 'WORK'].includes(nextWord)) {
+                                beginDepth++;
+                            }
                         } else if (word === 'CASE') {
                             caseDepth++;
                         } else if (word === 'END') {
@@ -400,6 +450,9 @@ const SQLMindMapParser = {
                                 beginDepth--;
                             }
                         }
+                        currentStmt += wordMatch[0];
+                        i += wordMatch[0].length;
+                        continue;
                     }
                 }
             }
@@ -434,26 +487,32 @@ const SQLMindMapParser = {
             if (t.type === 'PUNCTUATION' && t.value === ')' && parenDepth > 0) parenDepth--;
 
             if (parenDepth === 0 && t.type === 'KEYWORD') {
-                if (t.value === 'BEGIN') beginDepth++;
-                else if (t.value === 'CASE') caseDepth++;
-                else if (t.value === 'END') {
+                if (t.value === 'BEGIN') {
+                    if (!this._isNonBlockBeginAfter(tokens, i)) {
+                        beginDepth++;
+                    }
+                } else if (t.value === 'CASE') {
+                    caseDepth++;
+                } else if (t.value === 'END') {
                     if (caseDepth > 0) caseDepth--;
                     else if (beginDepth > 0) beginDepth--;
                 }
             }
 
             if (t.type === 'PUNCTUATION' && t.value === ';' && parenDepth === 0 && beginDepth === 0) {
-                if (currentStmt.length > 0) {
+                if (currentStmt.some(tok => tok.type !== 'WHITESPACE' && tok.type !== 'COMMENT')) {
                     statements.push(currentStmt);
-                    currentStmt = [];
                 }
+                currentStmt = [];
                 continue;
             }
 
             currentStmt.push(t);
         }
 
-        if (currentStmt.length > 0) statements.push(currentStmt);
+        if (currentStmt.some(tok => tok.type !== 'WHITESPACE' && tok.type !== 'COMMENT')) {
+            statements.push(currentStmt);
+        }
         return statements;
     },
 
@@ -475,18 +534,15 @@ const SQLMindMapParser = {
         while (i < tokens.length) {
             const t = tokens[i];
 
-            // -----------------------------------------------------------------
             // CREATE TABLE [IF NOT EXISTS] [schema].[table] ( ... )
-            // -----------------------------------------------------------------
             if (t.type === 'KEYWORD' && t.value === 'CREATE') {
                 let j = i + 1;
                 while (j < tokens.length && (tokens[j].type === 'WHITESPACE' || tokens[j].type === 'COMMENT')) j++;
-                
+
                 if (j < tokens.length && tokens[j].type === 'KEYWORD' && tokens[j].value === 'TABLE') {
                     j++;
                     while (j < tokens.length && (tokens[j].type === 'WHITESPACE' || tokens[j].type === 'COMMENT')) j++;
 
-                    // Optional IF NOT EXISTS
                     if (j < tokens.length && tokens[j].type === 'KEYWORD' && tokens[j].value === 'IF') {
                         j++;
                         while (j < tokens.length && (tokens[j].type === 'WHITESPACE' || tokens[j].type === 'COMMENT')) j++;
@@ -496,13 +552,12 @@ const SQLMindMapParser = {
                         while (j < tokens.length && (tokens[j].type === 'WHITESPACE' || tokens[j].type === 'COMMENT')) j++;
                     }
 
-                    // Table Name (may be schema-qualified e.g. [dbo].[orders])
                     let tableNameParts = [];
                     while (j < tokens.length) {
                         const tok = tokens[j];
                         if (tok.type === 'WHITESPACE' || tok.type === 'COMMENT') { j++; continue; }
                         if (tok.type === 'IDENTIFIER' || tok.type === 'KEYWORD') {
-                            tableNameParts.push(tok.cleanValue || tok.value);
+                            tableNameParts.push(tok.cleanValue || tok.original || tok.value);
                             j++;
                             let k = j;
                             while (k < tokens.length && (tokens[k].type === 'WHITESPACE' || tokens[k].type === 'COMMENT')) k++;
@@ -522,9 +577,7 @@ const SQLMindMapParser = {
 
                     while (j < tokens.length && (tokens[j].type === 'WHITESPACE' || tokens[j].type === 'COMMENT')) j++;
 
-                    // Find opening parenthesis of table body
                     if (j < tokens.length && tokens[j].type === 'PUNCTUATION' && tokens[j].value === '(') {
-                        const bodyOpenIndex = j;
                         const ddlStartIndex = t.start;
                         let parenDepth = 1;
                         j++;
@@ -535,10 +588,7 @@ const SQLMindMapParser = {
                             if (bt.type === 'PUNCTUATION' && bt.value === '(') parenDepth++;
                             if (bt.type === 'PUNCTUATION' && bt.value === ')') {
                                 parenDepth--;
-                                if (parenDepth === 0) {
-                                    // Found matching closing paren
-                                    break;
-                                }
+                                if (parenDepth === 0) break;
                             }
                             bodyTokens.push(bt);
                             j++;
@@ -547,7 +597,6 @@ const SQLMindMapParser = {
                         const ddlEndIndex = (j < tokens.length) ? tokens[j].end : ddlText.length;
                         const rawDDL = ddlText.substring(ddlStartIndex, ddlEndIndex);
 
-                        // Parse columns and table constraints from bodyTokens
                         const columns = [];
                         const colItems = [];
                         let currentItem = [];
@@ -555,7 +604,7 @@ const SQLMindMapParser = {
 
                         for (const bt of bodyTokens) {
                             if (bt.type === 'PUNCTUATION' && bt.value === '(') depth++;
-                            if (bt.type === 'PUNCTUATION' && bt.value === ')') depth--;
+                            if (bt.type === 'PUNCTUATION' && bt.value === ')' && depth > 0) depth--;
 
                             if (bt.type === 'PUNCTUATION' && bt.value === ',' && depth === 0) {
                                 if (currentItem.length > 0) {
@@ -570,23 +619,20 @@ const SQLMindMapParser = {
                         }
                         if (currentItem.length > 0) colItems.push(currentItem);
 
-                        // Process each item (column definition or table constraint)
                         for (const itemTokens of colItems) {
-                            // Trim leading/trailing whitespace
                             const nonWs = itemTokens.filter(tok => tok.type !== 'WHITESPACE');
                             if (nonWs.length === 0) continue;
 
                             const itemStr = nonWs.map(tok => tok.original || tok.value).join(' ');
+                            const firstTok = nonWs[0];
 
-                            // Check table-level constraint:
-                            // Starts with CONSTRAINT <name> PRIMARY KEY / UNIQUE / FOREIGN KEY / CHECK
-                            // or PRIMARY KEY ( ... ) or UNIQUE ( ... ) or FOREIGN KEY ( ... )
-                            const isTableConstraint = /^(?:CONSTRAINT\s+[`"\[\]a-zA-Z0-9_]+\s+)?(?:PRIMARY\s+KEY|UNIQUE|FOREIGN\s+KEY|CHECK)\b/i.test(itemStr);
+                            // Table-level constraint starts with unquoted CONSTRAINT / PRIMARY KEY / UNIQUE / FOREIGN KEY / CHECK / PERIOD
+                            const isTableConstraint = !firstTok.quoted &&
+                                /^(?:CONSTRAINT\s+(?:[`"\[\]]*[^`"\[\]\s]+[`"\[\]]*\s+))?(?:PRIMARY\s+KEY|UNIQUE|FOREIGN\s+KEY|CHECK|INDEX|PERIOD\s+FOR)\b/i.test(itemStr);
 
                             if (isTableConstraint) {
-                                // Table-level PRIMARY KEY
                                 if (/\bPRIMARY\s+KEY\b/i.test(itemStr)) {
-                                    const pkMatch = itemStr.match(/\(([^)]+)\)/);
+                                    const pkMatch = itemStr.match(/PRIMARY\s+KEY(?:\s+(?:CLUSTERED|NONCLUSTERED))?\s*\(([^)]+)\)/i);
                                     if (pkMatch) {
                                         const pkCols = pkMatch[1].split(',').map(s => cleanIdent(s.replace(/\b(?:ASC|DESC)\b/gi, '')));
                                         const isComposite = pkCols.length > 1;
@@ -598,7 +644,7 @@ const SQLMindMapParser = {
                                         });
                                     }
                                 } else if (/\bUNIQUE\b/i.test(itemStr)) {
-                                    const uqMatch = itemStr.match(/\(([^)]+)\)/);
+                                    const uqMatch = itemStr.match(/UNIQUE(?:\s+(?:CLUSTERED|NONCLUSTERED))?\s*\(([^)]+)\)/i);
                                     if (uqMatch) {
                                         const uqCols = uqMatch[1].split(',').map(s => cleanIdent(s.replace(/\b(?:ASC|DESC)\b/gi, '')));
                                         columns.forEach(col => {
@@ -608,7 +654,6 @@ const SQLMindMapParser = {
                                         });
                                     }
                                 }
-                                // Table-level FOREIGN KEY (col1, col2) REFERENCES target (col1, col2)
                                 if (/FOREIGN\s+KEY\b/i.test(itemStr) && /REFERENCES\b/i.test(itemStr)) {
                                     const fkMatch = itemStr.match(/FOREIGN\s+KEY\s*(?:\([^)]*\))?\s*\(([^)]+)\)\s*REFERENCES\s+([^(]+)\s*\(([^)]+)\)/i);
                                     if (fkMatch) {
@@ -630,45 +675,54 @@ const SQLMindMapParser = {
                                 continue;
                             }
 
-                            // Otherwise, it's a Column Definition
-                            // First token is column name
-                            const colNameTok = nonWs[0];
-                            const colName = cleanIdent(colNameTok.cleanValue || colNameTok.value);
-                            if (!colName || ['constraint', 'primary', 'foreign', 'unique', 'check', 'index', 'key'].includes(colName)) {
+                            // Column Definition
+                            const colName = cleanIdent(firstTok.cleanValue || firstTok.original || firstTok.value);
+                            if (!colName) continue;
+                            if (!firstTok.quoted && ['constraint', 'primary', 'foreign', 'unique', 'check', 'index'].includes(colName)) {
                                 continue;
                             }
 
-                            // Second token onwards is data type + inline constraints
                             let dataType = 'VARCHAR';
                             let k = 1;
                             if (k < nonWs.length) {
-                                let typeParts = [nonWs[k].value];
-                                k++;
-                                // Check if data type has parens e.g. VARCHAR(50) or DECIMAL(10, 2)
-                                if (k < nonWs.length && nonWs[k].value === '(') {
-                                    let pDepth = 0;
-                                    while (k < nonWs.length) {
-                                        typeParts.push(nonWs[k].value);
-                                        if (nonWs[k].value === '(') pDepth++;
-                                        if (nonWs[k].value === ')') {
-                                            pDepth--;
-                                            k++;
-                                            if (pDepth === 0) break;
-                                            continue;
-                                        }
-                                        k++;
+                                // T-SQL computed column: col_name AS (expr) [PERSISTED]
+                                if (nonWs[k].type === 'KEYWORD' && nonWs[k].value === 'AS') {
+                                    dataType = 'COMPUTED';
+                                } else {
+                                    // Support schema-qualified UDTs like [dbo].[Flag] or [nvarchar](100)
+                                    let baseTypeTok = nonWs[k];
+                                    k++;
+                                    if (k + 1 < nonWs.length && nonWs[k].value === '.') {
+                                        baseTypeTok = nonWs[k + 1];
+                                        k += 2;
                                     }
+                                    const cleanBaseType = (baseTypeTok.cleanValue || baseTypeTok.original || baseTypeTok.value).replace(/[`"\[\]]/g, '');
+                                    let typeParts = [cleanBaseType];
+
+                                    if (k < nonWs.length && nonWs[k].value === '(') {
+                                        let pDepth = 0;
+                                        while (k < nonWs.length) {
+                                            typeParts.push(nonWs[k].value);
+                                            if (nonWs[k].value === '(') pDepth++;
+                                            if (nonWs[k].value === ')') {
+                                                pDepth--;
+                                                k++;
+                                                if (pDepth === 0) break;
+                                                continue;
+                                            }
+                                            k++;
+                                        }
+                                    }
+                                    dataType = typeParts.join('').toUpperCase();
                                 }
-                                dataType = typeParts.join('').toUpperCase();
                             }
 
-                            // Inline constraints
                             const isPK = /\bPRIMARY\s+KEY\b/i.test(itemStr);
                             const isUnique = /\bUNIQUE\b/i.test(itemStr);
                             let isFK = false;
                             let references = null;
 
-                            const inlineRefMatch = itemStr.match(/REFERENCES\s+(?:(?:[`"\[\]a-zA-Z0-9_]+)\.)?[`"\[\]]*([a-zA-Z0-9_]+)[`"\[\]]*(?:\s*\([`"\[\]]*([a-zA-Z0-9_]+)[`"\[\]]*\))?/i);
+                            const inlineRefMatch = itemStr.match(/REFERENCES\s+(?:(?:[`"\[\]a-zA-Z0-9_]+)\.)?[`"\[\]]*([a-zA-Z0-9_ ]+?)[`"\[\]]*(?:\s*\([`"\[\]]*([a-zA-Z0-9_ ]+?)[`"\[\]]*\))?(?:\s|$|,)/i);
                             if (inlineRefMatch) {
                                 isFK = true;
                                 const refTable = cleanIdent(inlineRefMatch[1]);
@@ -703,9 +757,7 @@ const SQLMindMapParser = {
                 }
             }
 
-            // -----------------------------------------------------------------
-            // ALTER TABLE [table] ADD CONSTRAINT ... PRIMARY KEY / FOREIGN KEY
-            // -----------------------------------------------------------------
+            // ALTER TABLE [schema].[table] [WITH CHECK|NOCHECK] ADD [CONSTRAINT ...] PRIMARY KEY / FOREIGN KEY
             if (t.type === 'KEYWORD' && t.value === 'ALTER') {
                 let j = i + 1;
                 while (j < tokens.length && (tokens[j].type === 'WHITESPACE' || tokens[j].type === 'COMMENT')) j++;
@@ -718,7 +770,7 @@ const SQLMindMapParser = {
                         const tok = tokens[j];
                         if (tok.type === 'WHITESPACE' || tok.type === 'COMMENT') { j++; continue; }
                         if (tok.type === 'IDENTIFIER' || tok.type === 'KEYWORD') {
-                            tblParts.push(tok.cleanValue || tok.value);
+                            tblParts.push(tok.cleanValue || tok.original || tok.value);
                             j++;
                             let k = j;
                             while (k < tokens.length && (tokens[k].type === 'WHITESPACE' || tokens[k].type === 'COMMENT')) k++;
@@ -732,20 +784,22 @@ const SQLMindMapParser = {
                         }
                     }
 
-                    const targetTable = cleanIdent(tblParts[tblParts.length - 1] || '');
-                    // Read rest of ALTER TABLE until semicolon
+                    const fullAlterTarget = cleanIdent(tblParts.join('.'));
+                    const shortAlterTarget = cleanIdent(tblParts[tblParts.length - 1] || '');
                     const alterTokens = [];
                     while (j < tokens.length && !(tokens[j].type === 'PUNCTUATION' && tokens[j].value === ';')) {
+                        if (tokens[j].type === 'KEYWORD' && (tokens[j].value === 'CREATE' || tokens[j].value === 'ALTER' || tokens[j].value === 'GO')) {
+                            break;
+                        }
                         alterTokens.push(tokens[j]);
                         j++;
                     }
 
-                    const alterStr = alterTokens.map(tok => tok.original || tok.value).join(' ');
-                    const schema = schemas[targetTable];
+                    const alterStr = alterTokens.filter(tok => tok.type !== 'COMMENT').map(tok => tok.original || tok.value).join('');
+                    const schema = schemas[fullAlterTarget] || schemas[shortAlterTarget];
 
                     if (schema) {
-                        // Check PRIMARY KEY
-                        const pkMatch = alterStr.match(/ADD\s+(?:CONSTRAINT\s+[`"\[\]a-zA-Z0-9_]+\s+)?PRIMARY\s+KEY\s*(?:CLUSTERED\s+|NONCLUSTERED\s+)?\(([^)]+)\)/i);
+                        const pkMatch = alterStr.match(/ADD\s+(?:CONSTRAINT\s+[`"\[\]a-zA-Z0-9_]+\s+)?PRIMARY\s+KEY\s*(?:CLUSTERED|NONCLUSTERED)?\s*\(([^)]+)\)/i);
                         if (pkMatch) {
                             const cols = pkMatch[1].split(',').map(s => cleanIdent(s.replace(/\b(?:ASC|DESC)\b/gi, '')));
                             const isComposite = cols.length > 1;
@@ -757,8 +811,7 @@ const SQLMindMapParser = {
                             });
                         }
 
-                        // Check FOREIGN KEY
-                        const fkMatch = alterStr.match(/ADD\s+(?:CONSTRAINT\s+[`"\[\]a-zA-Z0-9_]+\s+)?FOREIGN\s+KEY\s*(?:CLUSTERED\s+|NONCLUSTERED\s+)?\(([^)]+)\)\s*REFERENCES\s+([^(]+)\s*\(([^)]+)\)/i);
+                        const fkMatch = alterStr.match(/ADD\s+(?:CONSTRAINT\s+[`"\[\]a-zA-Z0-9_]+\s+)?FOREIGN\s+KEY\s*(?:CLUSTERED|NONCLUSTERED)?\s*\(([^)]+)\)\s*REFERENCES\s+([^(]+)\s*\(([^)]+)\)/i);
                         if (fkMatch) {
                             const fkCols = fkMatch[1].split(',').map(s => cleanIdent(s));
                             const refTable = cleanIdent(fkMatch[2].split('.').pop());
@@ -779,9 +832,7 @@ const SQLMindMapParser = {
                 }
             }
 
-            // -----------------------------------------------------------------
             // CREATE [UNIQUE] [CLUSTERED|NONCLUSTERED] INDEX ... ON table (cols)
-            // -----------------------------------------------------------------
             if (t.type === 'KEYWORD' && t.value === 'CREATE') {
                 let j = i + 1;
                 while (j < tokens.length && (tokens[j].type === 'WHITESPACE' || tokens[j].type === 'COMMENT')) j++;
@@ -796,19 +847,19 @@ const SQLMindMapParser = {
                     while (j < tokens.length && (tokens[j].type === 'WHITESPACE' || tokens[j].type === 'COMMENT')) j++;
                 }
                 if (j < tokens.length && tokens[j].type === 'KEYWORD' && tokens[j].value === 'INDEX') {
-                    // Read index statement until semicolon
                     const indexTokens = [];
                     while (j < tokens.length && !(tokens[j].type === 'PUNCTUATION' && tokens[j].value === ';')) {
+                        if (tokens[j].type === 'KEYWORD' && (tokens[j].value === 'CREATE' || tokens[j].value === 'ALTER' || tokens[j].value === 'GO')) break;
                         indexTokens.push(tokens[j]);
                         j++;
                     }
-                    const indexStr = indexTokens.map(tok => tok.original || tok.value).join(' ');
-                    const onMatch = indexStr.match(/ON\s+(?:(?:[`"\[\]a-zA-Z0-9_]+)\.)?[`"\[\]]*([a-zA-Z0-9_]+)[`"\[\]]*\s*\(([^)]+)\)/i);
+                    const indexStr = indexTokens.filter(tok => tok.type !== 'COMMENT').map(tok => tok.original || tok.value).join('');
+                    const onMatch = indexStr.match(/ON\s+(?:([`"\[\]a-zA-Z0-9_]+)\.)?([`"\[\]a-zA-Z0-9_]+)\s*\(([^)]+)\)/i);
                     if (onMatch && isUnique) {
-                        const targetTable = cleanIdent(onMatch[1]);
-                        const cols = onMatch[2].split(',').map(s => cleanIdent(s.replace(/\b(?:ASC|DESC)\b/gi, '')));
-                        const isComposite = cols.length > 1;
-                        const schema = schemas[targetTable];
+                        const fullIdxTbl = onMatch[1] ? `${cleanIdent(onMatch[1])}.${cleanIdent(onMatch[2])}` : cleanIdent(onMatch[2]);
+                        const shortIdxTbl = cleanIdent(onMatch[2]);
+                        const cols = onMatch[3].split(',').map(s => cleanIdent(s.replace(/\b(?:ASC|DESC)\b/gi, '')));
+                        const schema = schemas[fullIdxTbl] || schemas[shortIdxTbl];
                         if (schema) {
                             schema.columns.forEach(c => {
                                 if (cols.includes(c.name)) {
@@ -828,17 +879,54 @@ const SQLMindMapParser = {
         return schemas;
     },
 
+    // Helper: Parse equality pairs from an ON condition (supports bracketed, quoted, and 3-part names)
+    parseJoinConditionPairs(conditionStr) {
+        const pairs = [];
+        if (!conditionStr || conditionStr === 'Cross / Natural Join' || conditionStr === 'Cross / Comma Join') {
+            return pairs;
+        }
+        const identPat = '(?:\\[[^\\]]+\\]|"[^"]+"|`[^`]+`|[a-zA-Z0-9_#@$]+)';
+        const sidePat = `(?:${identPat}\\s*\\.\\s*)?(${identPat})\\s*\\.\\s*(${identPat})`;
+        const eqRegex = new RegExp(`${sidePat}\\s*=\\s*${sidePat}`, 'g');
+        const clean = (s) => (s || '').replace(/^[`"\[]|[`"\]]$/g, '').replace(/\]\]/g, ']').toLowerCase();
+
+        let m;
+        while ((m = eqRegex.exec(conditionStr)) !== null) {
+            pairs.push({
+                leftAlias: clean(m[1]),
+                leftCol: clean(m[2]),
+                rightAlias: clean(m[3]),
+                rightCol: clean(m[4])
+            });
+        }
+        return pairs;
+    },
+
     // -------------------------------------------------------------------------
-    // 4. Dependency & Join Extraction
+    // 4. Scoped Dependency, Subquery, DML & Join Extraction
     // -------------------------------------------------------------------------
     extractDependencies(tokens, blockOwnerName, result, ddlSchemas) {
         let i = 0;
+        let parenDepth = 0;
 
-        const findSchema = (tblName) => {
-            if (!tblName || !ddlSchemas) return null;
+        const findSchema = (tblName, fullRef = null) => {
+            if (!ddlSchemas) return null;
+            if (fullRef) {
+                const cleanFull = fullRef.replace(/[`"\[\]]/g, '').toLowerCase();
+                if (ddlSchemas[cleanFull]) return ddlSchemas[cleanFull];
+            }
+            if (!tblName) return null;
             const clean = tblName.replace(/[`"\[\]]/g, '').split('.').pop().toLowerCase();
             return ddlSchemas[clean] || ddlSchemas[tblName.toLowerCase()] || null;
         };
+
+        const NON_IDENT_CLAUSE_KEYWORDS = new Set([
+            'FROM', 'JOIN', 'INNER', 'LEFT', 'RIGHT', 'FULL', 'CROSS', 'OUTER', 'NATURAL',
+            'APPLY', 'PIVOT', 'UNPIVOT', 'ON', 'USING', 'WHERE', 'GROUP', 'ORDER', 'BY',
+            'HAVING', 'UNION', 'INTERSECT', 'EXCEPT', 'AS', 'SET', 'VALUES', 'WHEN',
+            'MATCHED', 'THEN', 'SELECT', 'INSERT', 'UPDATE', 'DELETE', 'MERGE', 'INTO',
+            'LIMIT', 'OFFSET', 'OPTION', 'END', 'ELSE'
+        ]);
 
         const getFullIdentifier = (startIndex) => {
             let j = startIndex;
@@ -846,8 +934,8 @@ const SQLMindMapParser = {
             while (j < tokens.length) {
                 const t = tokens[j];
                 if (t.type === 'WHITESPACE' || t.type === 'COMMENT') { j++; continue; }
-                if (t.type === 'IDENTIFIER' || (t.type === 'KEYWORD' && !['FROM', 'JOIN', 'WHERE', 'GROUP', 'ORDER', 'BY', 'HAVING', 'ON', 'AS'].includes(t.value))) {
-                    parts.push(t.cleanValue || t.value);
+                if (t.type === 'IDENTIFIER' || (t.type === 'KEYWORD' && !NON_IDENT_CLAUSE_KEYWORDS.has(t.value))) {
+                    parts.push(t.cleanValue || t.original || t.value);
                     j++;
                     let k = j;
                     while (k < tokens.length && (tokens[k].type === 'WHITESPACE' || tokens[k].type === 'COMMENT')) k++;
@@ -861,7 +949,232 @@ const SQLMindMapParser = {
                     break;
                 }
             }
-            return { fullIdent: parts.join(''), endIndex: j };
+            return { fullIdent: parts.join(''), parts: parts.filter(p => p !== '.'), endIndex: j };
+        };
+
+        const skipTableHints = (idx) => {
+            let k = idx;
+            while (k < tokens.length && (tokens[k].type === 'WHITESPACE' || tokens[k].type === 'COMMENT')) k++;
+            if (k < tokens.length && tokens[k].type === 'KEYWORD' && tokens[k].value === 'WITH') {
+                let hintIdx = k + 1;
+                while (hintIdx < tokens.length && (tokens[hintIdx].type === 'WHITESPACE' || tokens[hintIdx].type === 'COMMENT')) hintIdx++;
+                if (hintIdx < tokens.length && tokens[hintIdx].type === 'PUNCTUATION' && tokens[hintIdx].value === '(') {
+                    let hDepth = 1;
+                    hintIdx++;
+                    while (hintIdx < tokens.length && hDepth > 0) {
+                        if (tokens[hintIdx].type === 'PUNCTUATION' && tokens[hintIdx].value === '(') hDepth++;
+                        if (tokens[hintIdx].type === 'PUNCTUATION' && tokens[hintIdx].value === ')') hDepth--;
+                        hintIdx++;
+                    }
+                    return hintIdx;
+                }
+            }
+            return idx;
+        };
+
+        const readOptionalAlias = (idx) => {
+            let k = skipTableHints(idx);
+            while (k < tokens.length && (tokens[k].type === 'WHITESPACE' || tokens[k].type === 'COMMENT')) k++;
+            let hadAs = false;
+            if (k < tokens.length && tokens[k].type === 'KEYWORD' && tokens[k].value === 'AS') {
+                hadAs = true;
+                k++;
+                while (k < tokens.length && (tokens[k].type === 'WHITESPACE' || tokens[k].type === 'COMMENT')) k++;
+            }
+            let alias = null;
+            if (k < tokens.length && (tokens[k].type === 'IDENTIFIER' || (hadAs && tokens[k].type === 'KEYWORD'))) {
+                const candidate = tokens[k].value.toUpperCase();
+                if (hadAs || !NON_IDENT_CLAUSE_KEYWORDS.has(candidate)) {
+                    alias = (tokens[k].cleanValue || tokens[k].original || tokens[k].value).replace(/[`"\[\]]/g, '').toLowerCase();
+                    k++;
+                    // Skip optional derived column list e.g. AS ref(col1, col2)
+                    let pIdx = k;
+                    while (pIdx < tokens.length && (tokens[pIdx].type === 'WHITESPACE' || tokens[pIdx].type === 'COMMENT')) pIdx++;
+                    if (pIdx < tokens.length && tokens[pIdx].type === 'PUNCTUATION' && tokens[pIdx].value === '(') {
+                        let d = 1;
+                        pIdx++;
+                        while (pIdx < tokens.length && d > 0) {
+                            if (tokens[pIdx].type === 'PUNCTUATION' && tokens[pIdx].value === '(') d++;
+                            if (tokens[pIdx].type === 'PUNCTUATION' && tokens[pIdx].value === ')') d--;
+                            pIdx++;
+                        }
+                        k = pIdx;
+                    }
+                    k = skipTableHints(k);
+                }
+            }
+            // Handle trailing PIVOT (...) [AS] pvt_alias or UNPIVOT (...) [AS] unpvt_alias
+            let pvtIdx = k;
+            while (pvtIdx < tokens.length && (tokens[pvtIdx].type === 'WHITESPACE' || tokens[pvtIdx].type === 'COMMENT')) pvtIdx++;
+            if (pvtIdx < tokens.length && tokens[pvtIdx].type === 'KEYWORD' && (tokens[pvtIdx].value === 'PIVOT' || tokens[pvtIdx].value === 'UNPIVOT')) {
+                pvtIdx++;
+                while (pvtIdx < tokens.length && (tokens[pvtIdx].type === 'WHITESPACE' || tokens[pvtIdx].type === 'COMMENT')) pvtIdx++;
+                if (pvtIdx < tokens.length && tokens[pvtIdx].type === 'PUNCTUATION' && tokens[pvtIdx].value === '(') {
+                    let d = 1;
+                    pvtIdx++;
+                    while (pvtIdx < tokens.length && d > 0) {
+                        if (tokens[pvtIdx].type === 'PUNCTUATION' && tokens[pvtIdx].value === '(') d++;
+                        if (tokens[pvtIdx].type === 'PUNCTUATION' && tokens[pvtIdx].value === ')') d--;
+                        pvtIdx++;
+                    }
+                }
+                const afterPvt = readOptionalAlias(pvtIdx);
+                return { alias: afterPvt.alias || alias, prevAlias: alias, endIndex: afterPvt.endIndex };
+            }
+            return { alias, prevAlias: null, endIndex: k };
+        };
+
+        const registerTableAndFlow = (tableName, fullIdent, alias, flowType = 'Data Flow') => {
+            if (!tableName || ['select', 'where', 'group', 'order', 'inner', 'left', 'right', 'outer', 'join', 'union', 'all', 'intersect', 'except', 'apply'].includes(tableName)) {
+                return false;
+            }
+            const isUpstreamCTE = !!result.ctes[tableName] || (result.tables[tableName] && result.tables[tableName].type === 'temp_table');
+            if (!isUpstreamCTE && !result.tables[tableName]) {
+                const schemaInfo = findSchema(tableName, fullIdent);
+                result.tables[tableName] = {
+                    name: tableName,
+                    type: tableName.startsWith('#') ? 'temp_table' : 'table',
+                    columns: schemaInfo ? schemaInfo.columns : [],
+                    hasDDL: !!(schemaInfo && schemaInfo.columns && schemaInfo.columns.length > 0),
+                    rawDDL: schemaInfo ? schemaInfo.rawDDL : null
+                };
+            }
+
+            const effAlias = alias || tableName;
+            result.aliasMap[effAlias] = tableName;
+            result.aliasMap[tableName] = tableName;
+
+            if (blockOwnerName && result.tables[blockOwnerName]) {
+                if (!result.tables[blockOwnerName].aliasMap) {
+                    result.tables[blockOwnerName].aliasMap = {};
+                }
+                result.tables[blockOwnerName].aliasMap[effAlias] = tableName;
+                result.tables[blockOwnerName].aliasMap[tableName] = tableName;
+            }
+
+            if (blockOwnerName && tableName !== blockOwnerName) {
+                if (result.ctes[blockOwnerName] && !result.ctes[blockOwnerName].dependencies.includes(tableName)) {
+                    result.ctes[blockOwnerName].dependencies.push(tableName);
+                }
+                if (result.tables[blockOwnerName]) {
+                    if (!result.tables[blockOwnerName].dependencies) result.tables[blockOwnerName].dependencies = [];
+                    if (!result.tables[blockOwnerName].dependencies.includes(tableName)) {
+                        result.tables[blockOwnerName].dependencies.push(tableName);
+                    }
+                }
+                if (!result.flows.some(f => f.source === tableName && f.target === blockOwnerName)) {
+                    result.flows.push({ source: tableName, target: blockOwnerName, flowType });
+                }
+            }
+            return true;
+        };
+
+        const readOnCondition = (idx) => {
+            let onIdx = idx;
+            while (onIdx < tokens.length && (tokens[onIdx].type === 'WHITESPACE' || tokens[onIdx].type === 'COMMENT')) onIdx++;
+            if (onIdx < tokens.length && tokens[onIdx].type === 'KEYWORD' && tokens[onIdx].value === 'ON') {
+                onIdx++;
+                const condTokens = [];
+                let cParenDepth = 0;
+                while (onIdx < tokens.length) {
+                    const ct = tokens[onIdx];
+                    if (ct.type === 'PUNCTUATION' && ct.value === '(') {
+                        // Recurse into any subquery inside ON (...)
+                        if (cParenDepth === 0) {
+                            let subD = 1;
+                            let subIdx = onIdx + 1;
+                            const subToks = [];
+                            while (subIdx < tokens.length && subD > 0) {
+                                if (tokens[subIdx].type === 'PUNCTUATION' && tokens[subIdx].value === '(') subD++;
+                                if (tokens[subIdx].type === 'PUNCTUATION' && tokens[subIdx].value === ')') {
+                                    subD--;
+                                    if (subD === 0) break;
+                                }
+                                subToks.push(tokens[subIdx]);
+                                subIdx++;
+                            }
+                            if (subToks.some(st => st.type === 'KEYWORD' && st.value === 'SELECT')) {
+                                this.extractDependencies(subToks, blockOwnerName, result, ddlSchemas);
+                            }
+                        }
+                        cParenDepth++;
+                    }
+                    if (ct.type === 'PUNCTUATION' && ct.value === ')') {
+                        if (cParenDepth === 0) break;
+                        cParenDepth--;
+                    }
+                    if (cParenDepth === 0 && ct.type === 'KEYWORD') {
+                        if (['JOIN', 'INNER', 'LEFT', 'RIGHT', 'FULL', 'CROSS', 'OUTER', 'WHERE', 'GROUP', 'ORDER', 'HAVING', 'UNION', 'INTERSECT', 'EXCEPT', 'APPLY', 'WHEN', 'SET', 'OPTION'].includes(ct.value)) {
+                            break;
+                        }
+                    }
+                    if (cParenDepth === 0 && ct.type === 'PUNCTUATION' && ct.value === ';') break;
+                    condTokens.push(ct);
+                    onIdx++;
+                }
+                const conditionStr = condTokens.filter(ct => ct.type !== 'COMMENT').map(ct => ct.original || ct.value).join('').trim() || 'Cross / Natural Join';
+                return { conditionStr, endIndex: onIdx };
+            }
+            return { conditionStr: 'Cross / Natural Join', endIndex: idx };
+        };
+
+        const resolveJoinLeftTable = (conditionStr, rightTable, fallbackLeft) => {
+            let leftTable = fallbackLeft || blockOwnerName;
+            const localMap = (blockOwnerName && result.tables[blockOwnerName] && result.tables[blockOwnerName].aliasMap) || result.aliasMap;
+            const pairs = this.parseJoinConditionPairs(conditionStr);
+            for (const p of pairs) {
+                const t1 = localMap[p.leftAlias] || p.leftAlias;
+                const t2 = localMap[p.rightAlias] || p.rightAlias;
+                if (t1 === rightTable && t2 !== rightTable) return t2;
+                if (t2 === rightTable && t1 !== rightTable) return t1;
+            }
+            return leftTable;
+        };
+
+        // Helper: process a parenthesized derived table / APPLY subquery `(SELECT ...) [AS] alias`
+        const processDerivedSubquery = (openParenIdx) => {
+            let depth = 1;
+            let j = openParenIdx + 1;
+            const subTokens = [];
+            while (j < tokens.length && depth > 0) {
+                if (tokens[j].type === 'PUNCTUATION' && tokens[j].value === '(') depth++;
+                if (tokens[j].type === 'PUNCTUATION' && tokens[j].value === ')') {
+                    depth--;
+                    if (depth === 0) {
+                        j++;
+                        break;
+                    }
+                }
+                subTokens.push(tokens[j]);
+                j++;
+            }
+
+            const { alias, prevAlias, endIndex } = readOptionalAlias(j);
+            const beforeDeps = blockOwnerName && result.tables[blockOwnerName] && result.tables[blockOwnerName].dependencies ?
+                result.tables[blockOwnerName].dependencies.slice() :
+                [];
+
+            if (subTokens.some(st => st.type === 'KEYWORD' && st.value === 'SELECT')) {
+                this.extractDependencies(subTokens, blockOwnerName, result, ddlSchemas);
+            }
+
+            const afterDeps = blockOwnerName && result.tables[blockOwnerName] && result.tables[blockOwnerName].dependencies ?
+                result.tables[blockOwnerName].dependencies :
+                [];
+            const newlyAdded = afterDeps.filter(d => !beforeDeps.includes(d));
+            const primarySubTable = newlyAdded[0] || afterDeps[afterDeps.length - 1] || null;
+
+            if (primarySubTable) {
+                [alias, prevAlias].filter(Boolean).forEach(al => {
+                    result.aliasMap[al] = primarySubTable;
+                    if (blockOwnerName && result.tables[blockOwnerName]) {
+                        if (!result.tables[blockOwnerName].aliasMap) result.tables[blockOwnerName].aliasMap = {};
+                        result.tables[blockOwnerName].aliasMap[al] = primarySubTable;
+                    }
+                });
+            }
+
+            return { primarySubTable, endIndex };
         };
 
         let lastTable = null;
@@ -869,67 +1182,214 @@ const SQLMindMapParser = {
         while (i < tokens.length) {
             const t = tokens[i];
 
+            // Recurse into scalar / WHERE EXISTS / WHERE IN subqueries inside parens without polluting outer lastTable
+            if (t.type === 'PUNCTUATION' && t.value === '(') {
+                let subD = 1;
+                let subIdx = i + 1;
+                const subToks = [];
+                while (subIdx < tokens.length && subD > 0) {
+                    if (tokens[subIdx].type === 'PUNCTUATION' && tokens[subIdx].value === '(') subD++;
+                    if (tokens[subIdx].type === 'PUNCTUATION' && tokens[subIdx].value === ')') {
+                        subD--;
+                        if (subD === 0) break;
+                    }
+                    subToks.push(tokens[subIdx]);
+                    subIdx++;
+                }
+                if (subToks.some(st => st.type === 'KEYWORD' && (st.value === 'SELECT' || st.value === 'FROM' || st.value === 'UPDATE' || st.value === 'INSERT' || st.value === 'DELETE' || st.value === 'MERGE'))) {
+                    this.extractDependencies(subToks, blockOwnerName, result, ddlSchemas);
+                }
+                i = subIdx + 1;
+                continue;
+            }
+
+            if (t.type === 'PUNCTUATION' && t.value === ')') {
+                if (parenDepth > 0) parenDepth--;
+                i++;
+                continue;
+            }
+
+            // Reset lastTable across UNION / INTERSECT / EXCEPT arms
+            if (t.type === 'KEYWORD' && ['UNION', 'INTERSECT', 'EXCEPT'].includes(t.value)) {
+                lastTable = null;
+                i++;
+                continue;
+            }
+
+            // -----------------------------------------------------------------
+            // DML inside procedure / batch blocks: UPDATE / DELETE / INSERT / MERGE
+            // -----------------------------------------------------------------
+            if (t.type === 'KEYWORD' && t.value === 'UPDATE') {
+                let j = i + 1;
+                while (j < tokens.length && (tokens[j].type === 'WHITESPACE' || tokens[j].type === 'COMMENT')) j++;
+                // Skip optional TOP (n) [PERCENT]
+                if (j < tokens.length && tokens[j].type === 'KEYWORD' && tokens[j].value === 'TOP') {
+                    j++;
+                    while (j < tokens.length && (tokens[j].type === 'WHITESPACE' || tokens[j].type === 'COMMENT')) j++;
+                    if (j < tokens.length && tokens[j].type === 'PUNCTUATION' && tokens[j].value === '(') {
+                        let d = 1; j++;
+                        while (j < tokens.length && d > 0) {
+                            if (tokens[j].value === '(') d++;
+                            if (tokens[j].value === ')') d--;
+                            j++;
+                        }
+                    } else if (j < tokens.length && tokens[j].type === 'NUMBER') {
+                        j++;
+                    }
+                    while (j < tokens.length && (tokens[j].type === 'WHITESPACE' || tokens[j].type === 'COMMENT')) j++;
+                    if (j < tokens.length && tokens[j].type === 'KEYWORD' && tokens[j].value === 'PERCENT') j++;
+                }
+                const { fullIdent, parts, endIndex } = getFullIdentifier(j);
+                if (fullIdent && parts.length > 0) {
+                    const updName = parts[parts.length - 1].replace(/[`"\[\]]/g, '').toLowerCase();
+                    // Check if updName is merely an alias resolved later by a FROM clause in the same UPDATE
+                    const hasFromClause = tokens.slice(endIndex).some(tk => tk.type === 'KEYWORD' && tk.value === 'FROM');
+                    if (!hasFromClause || parts.length > 1) {
+                        registerTableAndFlow(updName, fullIdent, updName, 'Update Target');
+                    }
+                    i = endIndex;
+                    continue;
+                }
+            }
+
+            if (t.type === 'KEYWORD' && t.value === 'DELETE') {
+                let j = i + 1;
+                while (j < tokens.length && (tokens[j].type === 'WHITESPACE' || tokens[j].type === 'COMMENT')) j++;
+                if (j < tokens.length && tokens[j].type === 'KEYWORD' && tokens[j].value === 'TOP') {
+                    j++;
+                    while (j < tokens.length && (tokens[j].type === 'WHITESPACE' || tokens[j].type === 'COMMENT')) j++;
+                    if (j < tokens.length && tokens[j].type === 'PUNCTUATION' && tokens[j].value === '(') {
+                        let d = 1; j++;
+                        while (j < tokens.length && d > 0) {
+                            if (tokens[j].value === '(') d++;
+                            if (tokens[j].value === ')') d--;
+                            j++;
+                        }
+                    } else if (j < tokens.length && tokens[j].type === 'NUMBER') {
+                        j++;
+                    }
+                    while (j < tokens.length && (tokens[j].type === 'WHITESPACE' || tokens[j].type === 'COMMENT')) j++;
+                    if (j < tokens.length && tokens[j].type === 'KEYWORD' && tokens[j].value === 'PERCENT') j++;
+                    while (j < tokens.length && (tokens[j].type === 'WHITESPACE' || tokens[j].type === 'COMMENT')) j++;
+                }
+                // If DELETE FROM ..., let the FROM handler below process it
+                if (j < tokens.length && tokens[j].type === 'KEYWORD' && tokens[j].value === 'FROM') {
+                    i = j;
+                    continue;
+                }
+                // Otherwise DELETE <target_or_alias> [FROM ...] [WHERE ...]
+                const { fullIdent, parts, endIndex } = getFullIdentifier(j);
+                if (fullIdent && parts.length > 0) {
+                    const delName = parts[parts.length - 1].replace(/[`"\[\]]/g, '').toLowerCase();
+                    let nextKwIdx = endIndex;
+                    while (nextKwIdx < tokens.length && (tokens[nextKwIdx].type === 'WHITESPACE' || tokens[nextKwIdx].type === 'COMMENT')) nextKwIdx++;
+                    const followedByFrom = nextKwIdx < tokens.length && tokens[nextKwIdx].type === 'KEYWORD' && tokens[nextKwIdx].value === 'FROM';
+                    if (!followedByFrom || parts.length > 1) {
+                        registerTableAndFlow(delName, fullIdent, delName, 'Delete Target');
+                    }
+                    i = endIndex;
+                    continue;
+                }
+            }
+
+            if (t.type === 'KEYWORD' && t.value === 'MERGE') {
+                let j = i + 1;
+                while (j < tokens.length && (tokens[j].type === 'WHITESPACE' || tokens[j].type === 'COMMENT')) j++;
+                if (j < tokens.length && tokens[j].type === 'KEYWORD' && tokens[j].value === 'TOP') {
+                    j++;
+                    while (j < tokens.length && (tokens[j].type === 'WHITESPACE' || tokens[j].type === 'COMMENT')) j++;
+                    if (j < tokens.length && tokens[j].value === '(') {
+                        let d = 1; j++;
+                        while (j < tokens.length && d > 0) {
+                            if (tokens[j].value === '(') d++;
+                            if (tokens[j].value === ')') d--;
+                            j++;
+                        }
+                    } else if (j < tokens.length && tokens[j].type === 'NUMBER') j++;
+                    while (j < tokens.length && (tokens[j].type === 'WHITESPACE' || tokens[j].type === 'COMMENT')) j++;
+                    if (j < tokens.length && tokens[j].type === 'KEYWORD' && tokens[j].value === 'PERCENT') j++;
+                    while (j < tokens.length && (tokens[j].type === 'WHITESPACE' || tokens[j].type === 'COMMENT')) j++;
+                }
+                if (j < tokens.length && tokens[j].type === 'KEYWORD' && tokens[j].value === 'INTO') j++;
+                const tgtInfo = getFullIdentifier(j);
+                if (tgtInfo.fullIdent) {
+                    const tgtTable = tgtInfo.parts[tgtInfo.parts.length - 1].replace(/[`"\[\]]/g, '').toLowerCase();
+                    const tgtAliasInfo = readOptionalAlias(tgtInfo.endIndex);
+                    registerTableAndFlow(tgtTable, tgtInfo.fullIdent, tgtAliasInfo.alias || tgtTable, 'Merge Target');
+
+                    let uIdx = tgtAliasInfo.endIndex;
+                    while (uIdx < tokens.length && (tokens[uIdx].type === 'WHITESPACE' || tokens[uIdx].type === 'COMMENT')) uIdx++;
+                    if (uIdx < tokens.length && tokens[uIdx].type === 'KEYWORD' && tokens[uIdx].value === 'USING') {
+                        uIdx++;
+                        while (uIdx < tokens.length && (tokens[uIdx].type === 'WHITESPACE' || tokens[uIdx].type === 'COMMENT')) uIdx++;
+                        let srcTable = null;
+                        let afterUsingIdx = uIdx;
+                        if (uIdx < tokens.length && tokens[uIdx].type === 'PUNCTUATION' && tokens[uIdx].value === '(') {
+                            const subRes = processDerivedSubquery(uIdx);
+                            srcTable = subRes.primarySubTable;
+                            afterUsingIdx = subRes.endIndex;
+                        } else {
+                            const srcInfo = getFullIdentifier(uIdx);
+                            if (srcInfo.fullIdent) {
+                                srcTable = srcInfo.parts[srcInfo.parts.length - 1].replace(/[`"\[\]]/g, '').toLowerCase();
+                                const srcAliasInfo = readOptionalAlias(srcInfo.endIndex);
+                                registerTableAndFlow(srcTable, srcInfo.fullIdent, srcAliasInfo.alias || srcTable, 'Merge Source');
+                                afterUsingIdx = srcAliasInfo.endIndex;
+                            }
+                        }
+                        const onRes = readOnCondition(afterUsingIdx);
+                        if (srcTable && tgtTable && srcTable !== tgtTable) {
+                            let hasMergeFlow = false;
+                            for (const fl of result.flows) {
+                                if (fl.source === srcTable && fl.target === tgtTable) {
+                                    hasMergeFlow = true;
+                                    break;
+                                }
+                            }
+                            if (!hasMergeFlow) {
+                                result.flows.push({ source: srcTable, target: tgtTable, flowType: 'Merge Flow' });
+                            }
+                            result.joins.push({
+                                source: srcTable,
+                                target: tgtTable,
+                                joinType: 'MERGE USING',
+                                condition: onRes.conditionStr,
+                                blockOwner: blockOwnerName || tgtTable
+                            });
+                        }
+                        i = onRes.endIndex;
+                        continue;
+                    }
+                }
+            }
+
             // -----------------------------------------------------------------
             // FROM clause
             // -----------------------------------------------------------------
             if (t.type === 'KEYWORD' && t.value === 'FROM') {
-                // Check if this FROM is inside a function call like EXTRACT(YEAR FROM date) or TRIM(FROM str)
-                let isFunctionFrom = false;
-                let lookBack = i - 1;
-                let pDepth = 0;
-                while (lookBack >= 0) {
-                    const pt = tokens[lookBack];
-                    if (pt.type === 'PUNCTUATION' && pt.value === ')') pDepth++;
-                    if (pt.type === 'PUNCTUATION' && pt.value === '(') {
-                        if (pDepth === 0) {
-                            // Find the token before '('
-                            let fnIdx = lookBack - 1;
-                            while (fnIdx >= 0 && (tokens[fnIdx].type === 'WHITESPACE' || tokens[fnIdx].type === 'COMMENT')) fnIdx--;
-                            if (fnIdx >= 0 && (tokens[fnIdx].type === 'IDENTIFIER' || tokens[fnIdx].type === 'KEYWORD')) {
-                                const fnName = tokens[fnIdx].value.toUpperCase();
-                                if (['EXTRACT', 'TRIM', 'SUBSTRING', 'OVER'].includes(fnName)) {
-                                    isFunctionFrom = true;
-                                }
-                            }
-                            break;
-                        } else {
-                            pDepth--;
-                        }
-                    }
-                    lookBack--;
-                }
-
-                if (isFunctionFrom) {
-                    i++;
-                    continue;
-                }
-
-                // Parse table sources in FROM (supports comma-separated joins: FROM t1 a, t2 b)
                 let j = i + 1;
+                lastTable = null;
+
                 while (j < tokens.length) {
                     while (j < tokens.length && (tokens[j].type === 'WHITESPACE' || tokens[j].type === 'COMMENT')) j++;
                     if (j >= tokens.length) break;
 
-                    // If it's a subquery: FROM (SELECT ...) AS alias
+                    // Derived table subquery: FROM (SELECT ...) [AS] alias [PIVOT (...) [AS] pvt]
                     if (tokens[j].type === 'PUNCTUATION' && tokens[j].value === '(') {
-                        // Skip subquery parens
-                        let depth = 1;
-                        j++;
-                        while (j < tokens.length && depth > 0) {
-                            if (tokens[j].type === 'PUNCTUATION' && tokens[j].value === '(') depth++;
-                            if (tokens[j].type === 'PUNCTUATION' && tokens[j].value === ')') depth--;
-                            j++;
+                        const subRes = processDerivedSubquery(j);
+                        if (subRes.primarySubTable) {
+                            if (lastTable && lastTable !== subRes.primarySubTable) {
+                                result.joins.push({
+                                    source: lastTable,
+                                    target: subRes.primarySubTable,
+                                    joinType: 'COMMA JOIN',
+                                    condition: 'Cross / Comma Join',
+                                    blockOwner: blockOwnerName
+                                });
+                            }
+                            lastTable = subRes.primarySubTable;
                         }
-                        // Optional alias
-                        while (j < tokens.length && (tokens[j].type === 'WHITESPACE' || tokens[j].type === 'COMMENT')) j++;
-                        if (j < tokens.length && tokens[j].type === 'KEYWORD' && tokens[j].value === 'AS') {
-                            j++;
-                            while (j < tokens.length && (tokens[j].type === 'WHITESPACE' || tokens[j].type === 'COMMENT')) j++;
-                        }
-                        if (j < tokens.length && (tokens[j].type === 'IDENTIFIER' || tokens[j].type === 'KEYWORD')) {
-                            j++;
-                        }
-                        // Check if comma follows
+                        j = subRes.endIndex;
                         while (j < tokens.length && (tokens[j].type === 'WHITESPACE' || tokens[j].type === 'COMMENT')) j++;
                         if (j < tokens.length && tokens[j].type === 'PUNCTUATION' && tokens[j].value === ',') {
                             j++;
@@ -938,122 +1398,56 @@ const SQLMindMapParser = {
                         break;
                     }
 
-                    const { fullIdent, endIndex } = getFullIdentifier(j);
-                    if (!fullIdent) break;
+                    const { fullIdent, parts, endIndex } = getFullIdentifier(j);
+                    if (!fullIdent || parts.length === 0) break;
 
-                    let tableName = fullIdent.replace(/[`"\[\]]/g, '').split('.').pop().toLowerCase();
-                    let alias = tableName;
+                    let tableName = parts[parts.length - 1].replace(/[`"\[\]]/g, '').toLowerCase();
                     let k = endIndex;
 
-                    // Check for optional AS alias or table hint
-                    while (k < tokens.length && (tokens[k].type === 'WHITESPACE' || tokens[k].type === 'COMMENT')) k++;
-                    
-                    // Table hint e.g. WITH (NOLOCK)
-                    if (k < tokens.length && tokens[k].type === 'KEYWORD' && tokens[k].value === 'WITH') {
-                        let hintIdx = k + 1;
-                        while (hintIdx < tokens.length && (tokens[hintIdx].type === 'WHITESPACE' || tokens[hintIdx].type === 'COMMENT')) hintIdx++;
-                        if (hintIdx < tokens.length && tokens[hintIdx].type === 'PUNCTUATION' && tokens[hintIdx].value === '(') {
-                            let hDepth = 1;
-                            hintIdx++;
-                            while (hintIdx < tokens.length && hDepth > 0) {
-                                if (tokens[hintIdx].type === 'PUNCTUATION' && tokens[hintIdx].value === '(') hDepth++;
-                                if (tokens[hintIdx].type === 'PUNCTUATION' && tokens[hintIdx].value === ')') hDepth--;
-                                hintIdx++;
-                            }
-                            k = hintIdx;
-                            while (k < tokens.length && (tokens[k].type === 'WHITESPACE' || tokens[k].type === 'COMMENT')) k++;
+                    // Check for TVF call or XML method call: identifier(...)
+                    let argCheck = k;
+                    while (argCheck < tokens.length && (tokens[argCheck].type === 'WHITESPACE' || tokens[argCheck].type === 'COMMENT')) argCheck++;
+                    let isXmlMethod = false;
+                    if (argCheck < tokens.length && tokens[argCheck].type === 'PUNCTUATION' && tokens[argCheck].value === '(') {
+                        let firstArgIdx = argCheck + 1;
+                        while (firstArgIdx < tokens.length && (tokens[firstArgIdx].type === 'WHITESPACE' || tokens[firstArgIdx].type === 'COMMENT')) firstArgIdx++;
+                        if (parts.length >= 2 && ['nodes', 'value', 'query', 'exist', 'modify'].includes(tableName) &&
+                            firstArgIdx < tokens.length && tokens[firstArgIdx].type === 'STRING') {
+                            isXmlMethod = true;
                         }
+                        let d = 1;
+                        argCheck++;
+                        while (argCheck < tokens.length && d > 0) {
+                            if (tokens[argCheck].type === 'PUNCTUATION' && tokens[argCheck].value === '(') d++;
+                            if (tokens[argCheck].type === 'PUNCTUATION' && tokens[argCheck].value === ')') d--;
+                            argCheck++;
+                        }
+                        k = argCheck;
                     }
 
-                    if (k < tokens.length && tokens[k].type === 'KEYWORD' && tokens[k].value === 'AS') {
-                        k++;
-                        while (k < tokens.length && (tokens[k].type === 'WHITESPACE' || tokens[k].type === 'COMMENT')) k++;
-                    }
+                    const aliasInfo = readOptionalAlias(k);
+                    k = aliasInfo.endIndex;
 
-                    if (k < tokens.length && (tokens[k].type === 'IDENTIFIER' || tokens[k].type === 'KEYWORD')) {
-                        const candidate = tokens[k].value.toUpperCase();
-                        // Ignore non-alias keywords
-                        if (!['JOIN', 'INNER', 'LEFT', 'RIGHT', 'FULL', 'CROSS', 'OUTER', 'ON', 'WHERE', 'GROUP', 'ORDER', 'HAVING', 'UNION', 'INTERSECT', 'EXCEPT', 'WITH', 'LIMIT', 'OFFSET'].includes(candidate)) {
-                            alias = tokens[k].cleanValue ? tokens[k].cleanValue.toLowerCase() : tokens[k].value.replace(/[`"\[\]]/g, '').toLowerCase();
-                            k++;
-                            // Check table hint after alias e.g. FROM tbl a WITH (NOLOCK)
-                            while (k < tokens.length && (tokens[k].type === 'WHITESPACE' || tokens[k].type === 'COMMENT')) k++;
-                            if (k < tokens.length && tokens[k].type === 'KEYWORD' && tokens[k].value === 'WITH') {
-                                let hintIdx = k + 1;
-                                while (hintIdx < tokens.length && (tokens[hintIdx].type === 'WHITESPACE' || tokens[hintIdx].type === 'COMMENT')) hintIdx++;
-                                if (hintIdx < tokens.length && tokens[hintIdx].type === 'PUNCTUATION' && tokens[hintIdx].value === '(') {
-                                    let hDepth = 1;
-                                    hintIdx++;
-                                    while (hintIdx < tokens.length && hDepth > 0) {
-                                        if (tokens[hintIdx].type === 'PUNCTUATION' && tokens[hintIdx].value === '(') hDepth++;
-                                        if (tokens[hintIdx].type === 'PUNCTUATION' && tokens[hintIdx].value === ')') hDepth--;
-                                        hintIdx++;
-                                    }
-                                    k = hintIdx;
-                                }
+                    if (!isXmlMethod) {
+                        const registered = registerTableAndFlow(tableName, fullIdent, aliasInfo.alias || tableName, 'Data Flow');
+                        if (registered) {
+                            if (lastTable && lastTable !== tableName) {
+                                result.joins.push({
+                                    source: lastTable,
+                                    target: tableName,
+                                    joinType: 'COMMA JOIN',
+                                    condition: 'Cross / Comma Join',
+                                    blockOwner: blockOwnerName
+                                });
                             }
+                            lastTable = tableName;
                         }
-                    }
-
-                    // Register Table
-                    if (!['select', 'where', 'group', 'order', 'inner', 'left', 'right', 'outer', 'join', 'union', 'all', 'intersect', 'except', 'apply'].includes(tableName)) {
-                        const isUpstreamCTE = !!result.ctes[tableName] || (result.tables[tableName] && result.tables[tableName].type === 'temp_table');
-                        if (!isUpstreamCTE && !result.tables[tableName]) {
-                            const schemaInfo = findSchema(tableName);
-                            result.tables[tableName] = {
-                                name: tableName,
-                                type: 'table',
-                                columns: schemaInfo ? schemaInfo.columns : [],
-                                hasDDL: !!(schemaInfo && schemaInfo.columns && schemaInfo.columns.length > 0),
-                                rawDDL: schemaInfo ? schemaInfo.rawDDL : null
-                            };
-                        }
-
-                        result.aliasMap[alias] = tableName;
-                        result.aliasMap[tableName] = tableName;
-
-                        if (blockOwnerName && result.tables[blockOwnerName]) {
-                            if (!result.tables[blockOwnerName].aliasMap) {
-                                result.tables[blockOwnerName].aliasMap = {};
-                            }
-                            result.tables[blockOwnerName].aliasMap[alias] = tableName;
-                            result.tables[blockOwnerName].aliasMap[tableName] = tableName;
-                        }
-
-                        if (blockOwnerName) {
-                            if (result.ctes[blockOwnerName]) {
-                                if (!result.ctes[blockOwnerName].dependencies.includes(tableName)) {
-                                    result.ctes[blockOwnerName].dependencies.push(tableName);
-                                }
-                            }
-                            if (result.tables[blockOwnerName]) {
-                                if (!result.tables[blockOwnerName].dependencies) result.tables[blockOwnerName].dependencies = [];
-                                if (!result.tables[blockOwnerName].dependencies.includes(tableName)) {
-                                    result.tables[blockOwnerName].dependencies.push(tableName);
-                                }
-                            }
-                            if (!result.flows.some(f => f.source === tableName && f.target === blockOwnerName)) {
-                                result.flows.push({ source: tableName, target: blockOwnerName, flowType: 'Data Flow' });
-                            }
-                        }
-
-                        // Comma join handling
-                        if (lastTable && lastTable !== tableName) {
-                            result.joins.push({
-                                source: lastTable,
-                                target: tableName,
-                                joinType: 'COMMA JOIN',
-                                condition: 'Cross / Comma Join',
-                                blockOwner: blockOwnerName
-                            });
-                        }
-                        lastTable = tableName;
                     }
 
                     j = k;
                     while (j < tokens.length && (tokens[j].type === 'WHITESPACE' || tokens[j].type === 'COMMENT')) j++;
                     if (j < tokens.length && tokens[j].type === 'PUNCTUATION' && tokens[j].value === ',') {
-                        j++; // next table in comma join
+                        j++;
                         continue;
                     }
                     break;
@@ -1068,7 +1462,6 @@ const SQLMindMapParser = {
             if (t.type === 'KEYWORD' && (t.value === 'JOIN' || t.value === 'APPLY')) {
                 const isApply = (t.value === 'APPLY');
 
-                // Determine Join Type by looking back
                 let joinTypeStr = isApply ? 'CROSS APPLY' : 'INNER JOIN';
                 let lookBack = i - 1;
                 let modifiers = [];
@@ -1082,7 +1475,6 @@ const SQLMindMapParser = {
                         break;
                     }
                 }
-
                 if (modifiers.length > 0) {
                     joinTypeStr = modifiers.join(' ') + (isApply ? ' APPLY' : ' JOIN');
                 }
@@ -1090,174 +1482,77 @@ const SQLMindMapParser = {
                 let j = i + 1;
                 while (j < tokens.length && (tokens[j].type === 'WHITESPACE' || tokens[j].type === 'COMMENT')) j++;
 
-                // If subquery in JOIN / APPLY
+                // Subquery in JOIN / APPLY: JOIN (SELECT ...) b ON ... or OUTER APPLY (SELECT ...) oa
                 if (j < tokens.length && tokens[j].type === 'PUNCTUATION' && tokens[j].value === '(') {
-                    let depth = 1;
-                    j++;
-                    while (j < tokens.length && depth > 0) {
-                        if (tokens[j].type === 'PUNCTUATION' && tokens[j].value === '(') depth++;
-                        if (tokens[j].type === 'PUNCTUATION' && tokens[j].value === ')') depth--;
-                        j++;
+                    const subRes = processDerivedSubquery(j);
+                    const onRes = readOnCondition(subRes.endIndex);
+                    if (subRes.primarySubTable) {
+                        const leftTable = resolveJoinLeftTable(onRes.conditionStr, subRes.primarySubTable, lastTable);
+                        if (leftTable && leftTable !== subRes.primarySubTable) {
+                            result.joins.push({
+                                source: leftTable,
+                                target: subRes.primarySubTable,
+                                joinType: joinTypeStr,
+                                condition: onRes.conditionStr,
+                                blockOwner: blockOwnerName
+                            });
+                        }
+                        lastTable = subRes.primarySubTable;
                     }
-                    i = j;
+                    i = onRes.endIndex;
                     continue;
                 }
 
-                const { fullIdent, endIndex } = getFullIdentifier(j);
-                if (fullIdent) {
-                    let tableName = fullIdent.replace(/[`"\[\]]/g, '').split('.').pop().toLowerCase();
-                    let alias = tableName;
+                const { fullIdent, parts, endIndex } = getFullIdentifier(j);
+                if (fullIdent && parts.length > 0) {
+                    let tableName = parts[parts.length - 1].replace(/[`"\[\]]/g, '').toLowerCase();
                     let k = endIndex;
 
-                    while (k < tokens.length && (tokens[k].type === 'WHITESPACE' || tokens[k].type === 'COMMENT')) k++;
+                    // Check for TVF args or XML .nodes('...') call
+                    let argCheck = k;
+                    while (argCheck < tokens.length && (tokens[argCheck].type === 'WHITESPACE' || tokens[argCheck].type === 'COMMENT')) argCheck++;
+                    let isXmlMethod = false;
+                    if (argCheck < tokens.length && tokens[argCheck].type === 'PUNCTUATION' && tokens[argCheck].value === '(') {
+                        let firstArgIdx = argCheck + 1;
+                        while (firstArgIdx < tokens.length && (tokens[firstArgIdx].type === 'WHITESPACE' || tokens[firstArgIdx].type === 'COMMENT')) firstArgIdx++;
+                        if (parts.length >= 2 && ['nodes', 'value', 'query', 'exist', 'modify'].includes(tableName) &&
+                            firstArgIdx < tokens.length && tokens[firstArgIdx].type === 'STRING') {
+                            isXmlMethod = true;
+                        }
+                        let d = 1;
+                        argCheck++;
+                        while (argCheck < tokens.length && d > 0) {
+                            if (tokens[argCheck].type === 'PUNCTUATION' && tokens[argCheck].value === '(') d++;
+                            if (tokens[argCheck].type === 'PUNCTUATION' && tokens[argCheck].value === ')') d--;
+                            argCheck++;
+                        }
+                        k = argCheck;
+                    }
 
-                    // Table hint e.g. WITH (NOLOCK)
-                    if (k < tokens.length && tokens[k].type === 'KEYWORD' && tokens[k].value === 'WITH') {
-                        let hintIdx = k + 1;
-                        while (hintIdx < tokens.length && (tokens[hintIdx].type === 'WHITESPACE' || tokens[hintIdx].type === 'COMMENT')) hintIdx++;
-                        if (hintIdx < tokens.length && tokens[hintIdx].type === 'PUNCTUATION' && tokens[hintIdx].value === '(') {
-                            let hDepth = 1;
-                            hintIdx++;
-                            while (hintIdx < tokens.length && hDepth > 0) {
-                                if (tokens[hintIdx].type === 'PUNCTUATION' && tokens[hintIdx].value === '(') hDepth++;
-                                if (tokens[hintIdx].type === 'PUNCTUATION' && tokens[hintIdx].value === ')') hDepth--;
-                                hintIdx++;
-                            }
-                            k = hintIdx;
-                            while (k < tokens.length && (tokens[k].type === 'WHITESPACE' || tokens[k].type === 'COMMENT')) k++;
+                    const aliasInfo = readOptionalAlias(k);
+                    const onRes = readOnCondition(aliasInfo.endIndex);
+
+                    if (!isXmlMethod) {
+                        const registered = registerTableAndFlow(
+                            tableName,
+                            fullIdent,
+                            aliasInfo.alias || tableName,
+                            isApply ? 'Apply Flow' : 'Data Flow'
+                        );
+                        if (registered) {
+                            const leftTable = resolveJoinLeftTable(onRes.conditionStr, tableName, lastTable);
+                            result.joins.push({
+                                source: leftTable,
+                                target: tableName,
+                                joinType: joinTypeStr,
+                                condition: onRes.conditionStr,
+                                blockOwner: blockOwnerName
+                            });
+                            lastTable = tableName;
                         }
                     }
 
-                    if (k < tokens.length && tokens[k].type === 'KEYWORD' && tokens[k].value === 'AS') {
-                        k++;
-                        while (k < tokens.length && (tokens[k].type === 'WHITESPACE' || tokens[k].type === 'COMMENT')) k++;
-                    }
-
-                    if (k < tokens.length && (tokens[k].type === 'IDENTIFIER' || tokens[k].type === 'KEYWORD')) {
-                        const candidate = tokens[k].value.toUpperCase();
-                        if (!['JOIN', 'INNER', 'LEFT', 'RIGHT', 'FULL', 'CROSS', 'OUTER', 'ON', 'WHERE', 'GROUP', 'ORDER', 'HAVING', 'UNION', 'INTERSECT', 'EXCEPT', 'WITH', 'LIMIT', 'OFFSET'].includes(candidate)) {
-                            alias = tokens[k].cleanValue ? tokens[k].cleanValue.toLowerCase() : tokens[k].value.replace(/[`"\[\]]/g, '').toLowerCase();
-                            k++;
-                            // Table hint after alias
-                            while (k < tokens.length && (tokens[k].type === 'WHITESPACE' || tokens[k].type === 'COMMENT')) k++;
-                            if (k < tokens.length && tokens[k].type === 'KEYWORD' && tokens[k].value === 'WITH') {
-                                let hintIdx = k + 1;
-                                while (hintIdx < tokens.length && (tokens[hintIdx].type === 'WHITESPACE' || tokens[hintIdx].type === 'COMMENT')) hintIdx++;
-                                if (hintIdx < tokens.length && tokens[hintIdx].type === 'PUNCTUATION' && tokens[hintIdx].value === '(') {
-                                    let hDepth = 1;
-                                    hintIdx++;
-                                    while (hintIdx < tokens.length && hDepth > 0) {
-                                        if (tokens[hintIdx].type === 'PUNCTUATION' && tokens[hintIdx].value === '(') hDepth++;
-                                        if (tokens[hintIdx].type === 'PUNCTUATION' && tokens[hintIdx].value === ')') hDepth--;
-                                        hintIdx++;
-                                    }
-                                    k = hintIdx;
-                                }
-                            }
-                        }
-                    }
-
-                    // Check for ON condition
-                    let conditionStr = 'Cross / Natural Join';
-                    let onIdx = k;
-                    while (onIdx < tokens.length && (tokens[onIdx].type === 'WHITESPACE' || tokens[onIdx].type === 'COMMENT')) onIdx++;
-
-                    if (onIdx < tokens.length && tokens[onIdx].type === 'KEYWORD' && tokens[onIdx].value === 'ON') {
-                        onIdx++;
-                        const condTokens = [];
-                        let cParenDepth = 0;
-                        while (onIdx < tokens.length) {
-                            const ct = tokens[onIdx];
-                            if (ct.type === 'PUNCTUATION' && ct.value === '(') cParenDepth++;
-                            if (ct.type === 'PUNCTUATION' && ct.value === ')') {
-                                if (cParenDepth === 0) break;
-                                cParenDepth--;
-                            }
-                            if (cParenDepth === 0 && ct.type === 'KEYWORD') {
-                                if (['JOIN', 'INNER', 'LEFT', 'RIGHT', 'FULL', 'CROSS', 'OUTER', 'WHERE', 'GROUP', 'ORDER', 'HAVING', 'UNION', 'INTERSECT', 'EXCEPT', 'APPLY'].includes(ct.value)) {
-                                    break;
-                                }
-                            }
-                            if (cParenDepth === 0 && ct.type === 'PUNCTUATION' && ct.value === ';') break;
-                            condTokens.push(ct);
-                            onIdx++;
-                        }
-                        conditionStr = condTokens.map(ct => ct.original || ct.value).join('').trim() || 'Cross / Natural Join';
-                        k = onIdx;
-                    }
-
-                    // Register Table
-                    if (!['select', 'where', 'group', 'order', 'inner', 'left', 'right', 'outer', 'join', 'union', 'all', 'intersect', 'except', 'apply'].includes(tableName)) {
-                        const isUpstreamCTE = !!result.ctes[tableName] || (result.tables[tableName] && result.tables[tableName].type === 'temp_table');
-                        if (!isUpstreamCTE && !result.tables[tableName]) {
-                            const schemaInfo = findSchema(tableName);
-                            result.tables[tableName] = {
-                                name: tableName,
-                                type: 'table',
-                                columns: schemaInfo ? schemaInfo.columns : [],
-                                hasDDL: !!(schemaInfo && schemaInfo.columns && schemaInfo.columns.length > 0),
-                                rawDDL: schemaInfo ? schemaInfo.rawDDL : null
-                            };
-                        }
-
-                        result.aliasMap[alias] = tableName;
-                        result.aliasMap[tableName] = tableName;
-
-                        if (blockOwnerName && result.tables[blockOwnerName]) {
-                            if (!result.tables[blockOwnerName].aliasMap) {
-                                result.tables[blockOwnerName].aliasMap = {};
-                            }
-                            result.tables[blockOwnerName].aliasMap[alias] = tableName;
-                            result.tables[blockOwnerName].aliasMap[tableName] = tableName;
-                        }
-
-                        if (blockOwnerName) {
-                            if (result.ctes[blockOwnerName]) {
-                                if (!result.ctes[blockOwnerName].dependencies.includes(tableName)) {
-                                    result.ctes[blockOwnerName].dependencies.push(tableName);
-                                }
-                            }
-                            if (result.tables[blockOwnerName]) {
-                                if (!result.tables[blockOwnerName].dependencies) result.tables[blockOwnerName].dependencies = [];
-                                if (!result.tables[blockOwnerName].dependencies.includes(tableName)) {
-                                    result.tables[blockOwnerName].dependencies.push(tableName);
-                                }
-                            }
-                            if (!result.flows.some(f => f.source === tableName && f.target === blockOwnerName)) {
-                                result.flows.push({ source: tableName, target: blockOwnerName, flowType: isApply ? 'Apply Flow' : 'Data Flow' });
-                            }
-                        }
-
-                        // Determine left table of the join from condition aliases or lastTable
-                        let leftTable = lastTable || blockOwnerName;
-                        if (conditionStr && conditionStr !== 'Cross / Natural Join') {
-                            const condMatch = conditionStr.match(/([a-zA-Z0-9_]+)\.([a-zA-Z0-9_]+)\s*=\s*([a-zA-Z0-9_]+)\.([a-zA-Z0-9_]+)/);
-                            if (condMatch) {
-                                const a1 = condMatch[1].toLowerCase();
-                                const a2 = condMatch[3].toLowerCase();
-                                const localMap = (blockOwnerName && result.tables[blockOwnerName] && result.tables[blockOwnerName].aliasMap) || result.aliasMap;
-                                const t1 = localMap[a1] || a1;
-                                const t2 = localMap[a2] || a2;
-                                if (t1 === tableName && t2 !== tableName) {
-                                    leftTable = t2;
-                                } else if (t2 === tableName && t1 !== tableName) {
-                                    leftTable = t1;
-                                }
-                            }
-                        }
-
-                        result.joins.push({
-                            source: leftTable,
-                            target: tableName,
-                            joinType: joinTypeStr,
-                            condition: conditionStr,
-                            blockOwner: blockOwnerName
-                        });
-
-                        lastTable = tableName;
-                    }
-
-                    i = k;
+                    i = onRes.endIndex;
                     continue;
                 }
             }
@@ -1267,7 +1562,7 @@ const SQLMindMapParser = {
     },
 
     // -------------------------------------------------------------------------
-    // 5. Statement Parsing (CTEs, INSERT INTO, SELECT INTO, Output)
+    // 5. Statement Parsing (CTEs, INSERT, UPDATE, DELETE, MERGE, SELECT INTO, Output)
     // -------------------------------------------------------------------------
     parseStatement(tokens, result, ddlSchemas) {
         let start = 0;
@@ -1275,13 +1570,12 @@ const SQLMindMapParser = {
         if (start >= tokens.length) return;
 
         // ---------------------------------------------------------------------
-        // Check for WITH (Common Table Expressions)
+        // WITH (Common Table Expressions)
         // ---------------------------------------------------------------------
         if (tokens[start].type === 'KEYWORD' && tokens[start].value === 'WITH') {
             let i = start + 1;
             while (i < tokens.length && (tokens[i].type === 'WHITESPACE' || tokens[i].type === 'COMMENT')) i++;
 
-            // Optional RECURSIVE
             if (i < tokens.length && tokens[i].type === 'KEYWORD' && tokens[i].value === 'RECURSIVE') {
                 i++;
                 while (i < tokens.length && (tokens[i].type === 'WHITESPACE' || tokens[i].type === 'COMMENT')) i++;
@@ -1291,20 +1585,18 @@ const SQLMindMapParser = {
                 while (i < tokens.length && (tokens[i].type === 'WHITESPACE' || tokens[i].type === 'COMMENT')) i++;
                 if (i >= tokens.length) break;
 
-                // CTE Name
-                if (tokens[i].type === 'IDENTIFIER') {
-                    let cteName = (tokens[i].cleanValue || tokens[i].value).replace(/[`"\[\]]/g, '').toLowerCase();
+                if (tokens[i].type === 'IDENTIFIER' || (tokens[i].type === 'KEYWORD' && !['SELECT', 'INSERT', 'UPDATE', 'DELETE', 'MERGE'].includes(tokens[i].value))) {
+                    let cteName = (tokens[i].cleanValue || tokens[i].original || tokens[i].value).replace(/[`"\[\]]/g, '').toLowerCase();
                     i++;
                     while (i < tokens.length && (tokens[i].type === 'WHITESPACE' || tokens[i].type === 'COMMENT')) i++;
 
-                    // Optional explicit column list: cte_name (col1, col2, ...)
                     let explicitCols = [];
                     if (i < tokens.length && tokens[i].type === 'PUNCTUATION' && tokens[i].value === '(') {
                         i++;
                         while (i < tokens.length) {
                             const ct = tokens[i];
                             if (ct.type === 'IDENTIFIER' || ct.type === 'KEYWORD') {
-                                explicitCols.push({ name: (ct.cleanValue || ct.value).replace(/[`"\[\]]/g, '').toLowerCase(), type: 'COL' });
+                                explicitCols.push({ name: (ct.cleanValue || ct.original || ct.value).replace(/[`"\[\]]/g, '').toLowerCase(), type: 'COL' });
                             }
                             if (ct.type === 'PUNCTUATION' && ct.value === ')') {
                                 i++;
@@ -1315,7 +1607,6 @@ const SQLMindMapParser = {
                         while (i < tokens.length && (tokens[i].type === 'WHITESPACE' || tokens[i].type === 'COMMENT')) i++;
                     }
 
-                    // Next must be AS
                     if (i < tokens.length && tokens[i].type === 'KEYWORD' && tokens[i].value === 'AS') {
                         i++;
                         while (i < tokens.length && (tokens[i].type === 'WHITESPACE' || tokens[i].type === 'COMMENT')) i++;
@@ -1334,11 +1625,13 @@ const SQLMindMapParser = {
 
                             let cteBodyTokens = tokens.slice(cteStart, i);
                             let cteSql = cteBodyTokens.map(t => t.original || t.value).join('');
+                            const explicitColNames = explicitCols.map(c => c.name);
 
                             result.ctes[cteName] = {
                                 name: cteName,
                                 sql: cteSql,
                                 columns: explicitCols,
+                                explicitColNames: explicitColNames,
                                 dependencies: []
                             };
 
@@ -1346,20 +1639,20 @@ const SQLMindMapParser = {
                                 name: cteName,
                                 type: 'cte',
                                 columns: explicitCols,
+                                explicitColNames: explicitColNames,
                                 sql: cteSql,
                                 dependencies: []
                             };
 
                             this.extractDependencies(cteBodyTokens, cteName, result, ddlSchemas);
 
-                            i++; // consume ')'
+                            i++;
                             while (i < tokens.length && (tokens[i].type === 'WHITESPACE' || tokens[i].type === 'COMMENT')) i++;
 
                             if (i < tokens.length && tokens[i].type === 'PUNCTUATION' && tokens[i].value === ',') {
-                                i++; // Next CTE in chain
+                                i++;
                                 continue;
                             } else {
-                                // End of WITH block: rest is the main query of this statement
                                 let mainTokens = tokens.slice(i);
                                 this.parseStatement(mainTokens, result, ddlSchemas);
                                 return;
@@ -1372,7 +1665,7 @@ const SQLMindMapParser = {
         }
 
         // ---------------------------------------------------------------------
-        // Check for INSERT INTO [schema].[table] (cols) SELECT ...
+        // INSERT [INTO] [schema].[table] [(cols)] SELECT ... / EXEC ...
         // ---------------------------------------------------------------------
         if (tokens[start].type === 'KEYWORD' && tokens[start].value === 'INSERT') {
             let j = start + 1;
@@ -1380,78 +1673,177 @@ const SQLMindMapParser = {
             if (j < tokens.length && tokens[j].type === 'KEYWORD' && tokens[j].value === 'INTO') {
                 j++;
                 while (j < tokens.length && (tokens[j].type === 'WHITESPACE' || tokens[j].type === 'COMMENT')) j++;
+            }
 
-                // Read target table name
-                let targetParts = [];
-                while (j < tokens.length) {
-                    const tok = tokens[j];
-                    if (tok.type === 'WHITESPACE' || tok.type === 'COMMENT') { j++; continue; }
-                    if (tok.type === 'IDENTIFIER' || tok.type === 'KEYWORD') {
-                        targetParts.push(tok.cleanValue || tok.value);
-                        j++;
-                        let k = j;
-                        while (k < tokens.length && (tokens[k].type === 'WHITESPACE' || tokens[k].type === 'COMMENT')) k++;
-                        if (k < tokens.length && tokens[k].type === 'OPERATOR' && tokens[k].value === '.') {
-                            j = k + 1;
-                        } else {
-                            break;
-                        }
+            let targetParts = [];
+            while (j < tokens.length) {
+                const tok = tokens[j];
+                if (tok.type === 'WHITESPACE' || tok.type === 'COMMENT') { j++; continue; }
+                if (tok.type === 'IDENTIFIER' || tok.type === 'KEYWORD') {
+                    targetParts.push(tok.cleanValue || tok.original || tok.value);
+                    j++;
+                    let k = j;
+                    while (k < tokens.length && (tokens[k].type === 'WHITESPACE' || tokens[k].type === 'COMMENT')) k++;
+                    if (k < tokens.length && tokens[k].type === 'OPERATOR' && tokens[k].value === '.') {
+                        j = k + 1;
                     } else {
                         break;
                     }
+                } else {
+                    break;
                 }
+            }
 
-                const targetTable = (targetParts[targetParts.length - 1] || '').replace(/[`"\[\]]/g, '').toLowerCase();
+            const targetTable = (targetParts[targetParts.length - 1] || '').replace(/[`"\[\]]/g, '').toLowerCase();
 
-                // Skip optional insert column list (col1, col2, ...)
-                while (j < tokens.length && (tokens[j].type === 'WHITESPACE' || tokens[j].type === 'COMMENT')) j++;
-                if (j < tokens.length && tokens[j].type === 'PUNCTUATION' && tokens[j].value === '(') {
-                    let d = 1;
+            while (j < tokens.length && (tokens[j].type === 'WHITESPACE' || tokens[j].type === 'COMMENT')) j++;
+            if (j < tokens.length && tokens[j].type === 'PUNCTUATION' && tokens[j].value === '(') {
+                let d = 1;
+                j++;
+                while (j < tokens.length && d > 0) {
+                    if (tokens[j].type === 'PUNCTUATION' && tokens[j].value === '(') d++;
+                    if (tokens[j].type === 'PUNCTUATION' && tokens[j].value === ')') d--;
                     j++;
-                    while (j < tokens.length && d > 0) {
-                        if (tokens[j].type === 'PUNCTUATION' && tokens[j].value === '(') d++;
-                        if (tokens[j].type === 'PUNCTUATION' && tokens[j].value === ')') d--;
-                        j++;
-                    }
                 }
+            }
 
-                // Check for subsequent SELECT query
-                while (j < tokens.length && (tokens[j].type === 'WHITESPACE' || tokens[j].type === 'COMMENT')) j++;
-                if (j < tokens.length && tokens[j].type === 'KEYWORD' && tokens[j].value === 'SELECT') {
-                    const selectTokens = tokens.slice(j);
-                    const outputType = targetTable.startsWith('#') ? 'temp_table' : 'table';
+            while (j < tokens.length && (tokens[j].type === 'WHITESPACE' || tokens[j].type === 'COMMENT')) j++;
+            if (targetTable && j < tokens.length && tokens[j].type === 'KEYWORD' && (tokens[j].value === 'SELECT' || tokens[j].value === 'WITH')) {
+                const selectTokens = tokens.slice(j);
+                const outputType = targetTable.startsWith('#') ? 'temp_table' : 'table';
 
-                    result.tables[targetTable] = {
-                        name: targetTable,
-                        type: outputType,
-                        columns: [],
-                        sql: selectTokens.map(t => t.original || t.value).join('')
-                    };
+                result.tables[targetTable] = {
+                    name: targetTable,
+                    type: outputType,
+                    columns: [],
+                    sql: selectTokens.map(t => t.original || t.value).join('')
+                };
 
-                    this.extractDependencies(selectTokens, targetTable, result, ddlSchemas);
-                    return;
-                }
+                this.extractDependencies(selectTokens, targetTable, result, ddlSchemas);
+                return;
             }
         }
 
         // ---------------------------------------------------------------------
-        // Check for SELECT ... INTO #temp_table
+        // Top-level UPDATE / DELETE / MERGE statement
+        // ---------------------------------------------------------------------
+        if (tokens[start].type === 'KEYWORD' && ['UPDATE', 'DELETE', 'MERGE'].includes(tokens[start].value)) {
+            const dmlVerb = tokens[start].value;
+            if (dmlVerb === 'MERGE') {
+                this.extractDependencies(tokens.slice(start), null, result, ddlSchemas);
+                return;
+            }
+
+            // Resolve actual target table for UPDATE t ... FROM target_tbl t / DELETE t FROM target_tbl t
+            let j = start + 1;
+            while (j < tokens.length && (tokens[j].type === 'WHITESPACE' || tokens[j].type === 'COMMENT')) j++;
+            if (j < tokens.length && tokens[j].type === 'KEYWORD' && tokens[j].value === 'TOP') {
+                j++;
+                while (j < tokens.length && (tokens[j].type === 'WHITESPACE' || tokens[j].type === 'COMMENT')) j++;
+                if (j < tokens.length && tokens[j].value === '(') {
+                    let d = 1; j++;
+                    while (j < tokens.length && d > 0) {
+                        if (tokens[j].value === '(') d++;
+                        if (tokens[j].value === ')') d--;
+                        j++;
+                    }
+                } else if (j < tokens.length && tokens[j].type === 'NUMBER') j++;
+                while (j < tokens.length && (tokens[j].type === 'WHITESPACE' || tokens[j].type === 'COMMENT')) j++;
+                if (j < tokens.length && tokens[j].type === 'KEYWORD' && tokens[j].value === 'PERCENT') j++;
+                while (j < tokens.length && (tokens[j].type === 'WHITESPACE' || tokens[j].type === 'COMMENT')) j++;
+            }
+            if (dmlVerb === 'DELETE' && j < tokens.length && tokens[j].type === 'KEYWORD' && tokens[j].value === 'FROM') {
+                j++;
+                while (j < tokens.length && (tokens[j].type === 'WHITESPACE' || tokens[j].type === 'COMMENT')) j++;
+            }
+
+            let tgtParts = [];
+            while (j < tokens.length) {
+                const tok = tokens[j];
+                if (tok.type === 'WHITESPACE' || tok.type === 'COMMENT') { j++; continue; }
+                if (tok.type === 'IDENTIFIER' || (tok.type === 'KEYWORD' && !['SET', 'FROM', 'WHERE'].includes(tok.value))) {
+                    tgtParts.push(tok.cleanValue || tok.original || tok.value);
+                    j++;
+                    let k = j;
+                    while (k < tokens.length && (tokens[k].type === 'WHITESPACE' || tokens[k].type === 'COMMENT')) k++;
+                    if (k < tokens.length && tokens[k].value === '.') { j = k + 1; } else break;
+                } else break;
+            }
+
+            const rawTarget = (tgtParts[tgtParts.length - 1] || '').replace(/[`"\[\]]/g, '').toLowerCase();
+            if (rawTarget) {
+                // Probe FROM/JOIN aliases in this statement first to see if rawTarget is a table alias (e.g. UPDATE t ... FROM dbo.target_tbl t)
+                const probe = { tables: {}, ctes: result.ctes, joins: [], flows: [], aliasMap: {} };
+                this.extractDependencies(tokens.slice(j), null, probe, ddlSchemas);
+                const resolvedTarget = probe.aliasMap[rawTarget] || rawTarget;
+                const schemaInfo = ddlSchemas && (ddlSchemas[resolvedTarget] || ddlSchemas[tgtParts.join('.').replace(/[`"\[\]]/g, '').toLowerCase()]);
+
+                if (!result.tables[resolvedTarget]) {
+                    result.tables[resolvedTarget] = {
+                        name: resolvedTarget,
+                        type: resolvedTarget.startsWith('#') ? 'temp_table' : 'table',
+                        columns: schemaInfo ? schemaInfo.columns : [],
+                        hasDDL: !!(schemaInfo && schemaInfo.columns && schemaInfo.columns.length > 0),
+                        rawDDL: schemaInfo ? schemaInfo.rawDDL : null
+                    };
+                }
+                this.extractDependencies(tokens.slice(j), resolvedTarget, result, ddlSchemas);
+                return;
+            }
+        }
+
+        // ---------------------------------------------------------------------
+        // Procedure / Batch Compound Statements (e.g. BEGIN ... END with multiple statements)
+        // ---------------------------------------------------------------------
+        const hasTopLevelSelect = (() => {
+            let d = 0;
+            for (let k = start; k < tokens.length; k++) {
+                if (tokens[k].type === 'PUNCTUATION' && tokens[k].value === '(') d++;
+                if (tokens[k].type === 'PUNCTUATION' && tokens[k].value === ')' && d > 0) d--;
+                if (d === 0 && tokens[k].type === 'KEYWORD' && tokens[k].value === 'SELECT') return true;
+            }
+            return false;
+        })();
+
+        if (!hasTopLevelSelect) {
+            this.extractDependencies(tokens.slice(start), null, result, ddlSchemas);
+            return;
+        }
+
+        // ---------------------------------------------------------------------
+        // SELECT ... [INTO #temp_table]
         // ---------------------------------------------------------------------
         let intoTable = null;
         let selectTokensWithoutInto = [];
-
         let inSelect = false;
+        let pDepth = 0;
+
         for (let i = start; i < tokens.length; i++) {
             const tok = tokens[i];
-            if (tok.type === 'KEYWORD' && tok.value === 'SELECT') inSelect = true;
+            if (tok.type === 'PUNCTUATION' && tok.value === '(') pDepth++;
+            if (tok.type === 'PUNCTUATION' && tok.value === ')' && pDepth > 0) pDepth--;
 
-            if (inSelect && tok.type === 'KEYWORD' && tok.value === 'INTO') {
-                // Peek next token for into table name
+            if (pDepth === 0 && tok.type === 'KEYWORD' && tok.value === 'SELECT') inSelect = true;
+            if (pDepth === 0 && tok.type === 'KEYWORD' && tok.value === 'FROM') inSelect = false;
+
+            if (inSelect && pDepth === 0 && tok.type === 'KEYWORD' && tok.value === 'INTO') {
                 let j = i + 1;
                 while (j < tokens.length && (tokens[j].type === 'WHITESPACE' || tokens[j].type === 'COMMENT')) j++;
-                if (j < tokens.length && (tokens[j].type === 'IDENTIFIER' || tokens[j].type === 'STRING')) {
-                    intoTable = (tokens[j].cleanValue || tokens[j].value).replace(/[`"\[\]]/g, '').toLowerCase();
-                    i = j; // skip INTO and table name
+                let intoParts = [];
+                while (j < tokens.length) {
+                    const it = tokens[j];
+                    if (it.type === 'WHITESPACE' || it.type === 'COMMENT') { j++; continue; }
+                    if (it.type === 'IDENTIFIER' || it.type === 'STRING' || (it.type === 'KEYWORD' && it.value !== 'FROM')) {
+                        intoParts.push(it.cleanValue || it.original || it.value);
+                        j++;
+                        let k = j;
+                        while (k < tokens.length && (tokens[k].type === 'WHITESPACE' || tokens[k].type === 'COMMENT')) k++;
+                        if (k < tokens.length && tokens[k].value === '.') { j = k + 1; } else break;
+                    } else break;
+                }
+                if (intoParts.length > 0) {
+                    intoTable = intoParts[intoParts.length - 1].replace(/[`"\[\]]/g, '').toLowerCase();
+                    i = j - 1;
                     continue;
                 }
             }
@@ -1461,12 +1853,14 @@ const SQLMindMapParser = {
         const outputName = intoTable || 'main_query_output';
         const outputType = intoTable ? 'temp_table' : 'output';
 
-        if (!result.tables[outputName] || result.tables[outputName].type === 'table') {
+        // Always update main_query_output to reflect the final SELECT in a multi-statement script
+        if (!result.tables[outputName] || result.tables[outputName].type === 'table' || outputName === 'main_query_output') {
             result.tables[outputName] = {
                 name: outputName === 'main_query_output' ? 'Final Query Result' : outputName,
                 type: outputType,
                 columns: [],
-                sql: selectTokensWithoutInto.map(t => t.original || t.value).join('')
+                sql: selectTokensWithoutInto.map(t => t.original || t.value).join(''),
+                aliasMap: (result.tables[outputName] && result.tables[outputName].aliasMap) || {}
             };
         }
 
@@ -1495,7 +1889,6 @@ const SQLMindMapParser = {
                         arms.push(armTokens.map(tok => tok.original || tok.value).join(''));
                         armTokens = [];
                     }
-                    // If UNION ALL, skip ALL
                     if (t.value === 'UNION' && i + 1 < tokens.length) {
                         let next = i + 1;
                         while (next < tokens.length && (tokens[next].type === 'WHITESPACE' || tokens[next].type === 'COMMENT')) next++;
@@ -1511,17 +1904,39 @@ const SQLMindMapParser = {
             return arms.length > 0 ? arms : [sql];
         };
 
+        const DISALLOWED_COL_KEYWORDS = new Set([
+            'SELECT', 'FROM', 'WHERE', 'GROUP', 'ORDER', 'BY', 'HAVING', 'AS',
+            'JOIN', 'INNER', 'LEFT', 'RIGHT', 'FULL', 'OUTER', 'CROSS', 'APPLY',
+            'ON', 'CASE', 'WHEN', 'THEN', 'ELSE', 'END', 'OVER', 'PARTITION',
+            'AND', 'OR', 'NOT', 'IN', 'IS', 'NULL', 'DISTINCT', 'TOP', 'INTO',
+            'EXISTS', 'BETWEEN', 'LIKE'
+        ]);
+
+        const isColNameToken = (tok) => {
+            if (!tok) return false;
+            if (tok.type === 'IDENTIFIER') return true;
+            if (tok.type === 'KEYWORD' && !DISALLOWED_COL_KEYWORDS.has(tok.value)) return true;
+            return false;
+        };
+
+        const cleanTokName = (tok) => (tok.cleanValue || tok.original || tok.value).replace(/[`"'\[\]]/g, '');
+
         const extractFromOneSelect = (selectStr) => {
             const cols = [];
             const tokens = this.tokenizeSQL(selectStr);
             let i = 0;
 
-            // Find top-level SELECT
-            while (i < tokens.length && !(tokens[i].type === 'KEYWORD' && tokens[i].value === 'SELECT')) i++;
+            // Find top-level SELECT (at paren depth 0)
+            let scanDepth = 0;
+            while (i < tokens.length) {
+                if (tokens[i].type === 'PUNCTUATION' && tokens[i].value === '(') scanDepth++;
+                if (tokens[i].type === 'PUNCTUATION' && tokens[i].value === ')' && scanDepth > 0) scanDepth--;
+                if (scanDepth === 0 && tokens[i].type === 'KEYWORD' && tokens[i].value === 'SELECT') break;
+                i++;
+            }
             if (i >= tokens.length) return cols;
-            i++; // skip SELECT
+            i++;
 
-            // Skip DISTINCT or ALL
             while (i < tokens.length && (tokens[i].type === 'WHITESPACE' || tokens[i].type === 'COMMENT')) i++;
             if (i < tokens.length && tokens[i].type === 'KEYWORD' && (tokens[i].value === 'DISTINCT' || tokens[i].value === 'ALL')) {
                 i++;
@@ -1540,7 +1955,7 @@ const SQLMindMapParser = {
                         if (tokens[i].type === 'PUNCTUATION' && tokens[i].value === ')') d--;
                         i++;
                     }
-                } else if (i < tokens.length && tokens[i].type === 'NUMBER') {
+                } else if (i < tokens.length && (tokens[i].type === 'NUMBER' || tokens[i].type === 'IDENTIFIER')) {
                     i++;
                 }
                 while (i < tokens.length && (tokens[i].type === 'WHITESPACE' || tokens[i].type === 'COMMENT')) i++;
@@ -1558,7 +1973,7 @@ const SQLMindMapParser = {
                 }
             }
 
-            // Collect column tokens until depth 0 FROM (ignoring EXTRACT/TRIM FROM)
+            // Collect column tokens until depth 0 FROM / WHERE / GROUP / ORDER / INTO
             const colListTokens = [];
             let depth = 0;
             let fromTokenIdx = -1;
@@ -1568,10 +1983,11 @@ const SQLMindMapParser = {
                 if (t.type === 'PUNCTUATION' && t.value === '(') depth++;
                 if (t.type === 'PUNCTUATION' && t.value === ')' && depth > 0) depth--;
 
-                if (depth === 0 && t.type === 'KEYWORD' && t.value === 'FROM') {
-                    fromTokenIdx = i;
+                if (depth === 0 && t.type === 'KEYWORD' && ['FROM', 'WHERE', 'GROUP', 'ORDER', 'HAVING', 'UNION', 'INTERSECT', 'EXCEPT'].includes(t.value)) {
+                    if (t.value === 'FROM') fromTokenIdx = i;
                     break;
                 }
+                if (depth === 0 && t.type === 'PUNCTUATION' && t.value === ';') break;
                 colListTokens.push(t);
                 i++;
             }
@@ -1621,7 +2037,7 @@ const SQLMindMapParser = {
                                 }
                                 let subAlias = `inline_${Object.keys(localSchemas).length}`;
                                 if (aIdx < tokens.length && (tokens[aIdx].type === 'IDENTIFIER' || tokens[aIdx].type === 'KEYWORD')) {
-                                    subAlias = (tokens[aIdx].cleanValue || tokens[aIdx].value).replace(/[`"\[\]]/g, '').toLowerCase();
+                                    subAlias = cleanTokName(tokens[aIdx]).toLowerCase();
                                 }
                                 localSchemas[subAlias] = extractFromOneSelect(subSql);
                             }
@@ -1637,17 +2053,25 @@ const SQLMindMapParser = {
 
             // Parse each column item
             for (const itemToks of rawColTokens) {
-                const nonWs = itemToks.filter(t => t.type !== 'WHITESPACE' && t.type !== 'COMMENT');
+                let nonWs = itemToks.filter(t => t.type !== 'WHITESPACE' && t.type !== 'COMMENT');
                 if (nonWs.length === 0) continue;
+
+                // T-SQL leading alias or variable assignment: `col_alias = expr` or `@var = expr`
+                let tsqlLeadingAlias = null;
+                if (nonWs.length >= 3 &&
+                    (isColNameToken(nonWs[0]) || nonWs[0].type === 'STRING') &&
+                    nonWs[1].type === 'OPERATOR' && nonWs[1].value === '=') {
+                    const rawTarget = cleanTokName(nonWs[0]);
+                    tsqlLeadingAlias = rawTarget.startsWith('@') ? rawTarget.replace(/^@+/, '') : rawTarget;
+                    nonWs = nonWs.slice(2);
+                }
 
                 const itemStr = nonWs.map(t => t.original || t.value).join('');
 
-                // -------------------------------------------------------------
-                // Star expansion (* or prefix.*)
-                // -------------------------------------------------------------
-                const starMatch = itemStr.match(/^(?:([a-zA-Z0-9_]+)\.)?\*$/);
-                if (starMatch) {
-                    const tblPrefix = starMatch[1] ? starMatch[1].toLowerCase() : null;
+                // Star expansion (* or [schema.]prefix.*)
+                const starMatch = itemStr.match(/^(?:(?:[`"\[\]a-zA-Z0-9_]+\.)*([`"\[\]a-zA-Z0-9_]+)\.)?\*$/);
+                if (starMatch && !tsqlLeadingAlias) {
+                    const tblPrefix = starMatch[1] ? starMatch[1].replace(/[`"\[\]]/g, '').toLowerCase() : null;
                     if (result && result.tables) {
                         let sourcesToExpand = [];
                         const localAliasMap = (tableName && result.tables[tableName] && result.tables[tableName].aliasMap) || result.aliasMap;
@@ -1661,7 +2085,6 @@ const SQLMindMapParser = {
                                 sourcesToExpand.push({ alias: tblPrefix, isInline: false, cols: result.tables[tblPrefix].columns || [] });
                             }
                         } else {
-                            // Expand ALL sources
                             for (const alias in localSchemas) {
                                 sourcesToExpand.push({ alias, isInline: true, cols: localSchemas[alias] });
                             }
@@ -1672,7 +2095,9 @@ const SQLMindMapParser = {
                             } else if (tableName && result.ctes[tableName] && result.ctes[tableName].dependencies && result.ctes[tableName].dependencies.length > 0) {
                                 deps = result.ctes[tableName].dependencies;
                             } else if (tableName && result.flows) {
-                                deps = result.flows.filter(f => f.target === tableName).map(f => f.source);
+                                for (const fl of result.flows) {
+                                    if (fl.target === tableName) deps.push(fl.source);
+                                }
                             }
 
                             for (const dep of deps) {
@@ -1694,25 +2119,23 @@ const SQLMindMapParser = {
                                     if (c.name === '*') continue;
                                     expandedCount++;
                                     if (src.isInline) {
-                                        const colObj = {
+                                        cols.push({
                                             name: c.name,
                                             type: c.type || 'COL',
                                             tblPrefix: c.tblPrefix,
                                             srcCol: c.srcCol,
                                             sourceCols: c.sourceCols || [{ tblPrefix: c.tblPrefix, srcCol: c.srcCol }],
                                             srcCols: c.sourceCols || [{ tblPrefix: c.tblPrefix, srcCol: c.srcCol }]
-                                        };
-                                        cols.push(colObj);
+                                        });
                                     } else {
-                                        const colObj = {
+                                        cols.push({
                                             name: c.name,
                                             type: 'COL',
                                             tblPrefix: src.alias,
                                             srcCol: c.name,
                                             sourceCols: [{ tblPrefix: src.alias, srcCol: c.name }],
                                             srcCols: [{ tblPrefix: src.alias, srcCol: c.name }]
-                                        };
-                                        cols.push(colObj);
+                                        });
                                     }
                                 }
                             }
@@ -1720,153 +2143,155 @@ const SQLMindMapParser = {
                         }
                     }
 
-                    // Fallback to literal *
                     cols.push({ name: '*', type: 'COL', tblPrefix: tblPrefix, srcCol: '*', sourceCols: [], srcCols: [] });
                     continue;
                 }
 
-                // -------------------------------------------------------------
-                // Simple Column: [tbl.]col [[AS] alias]
-                // -------------------------------------------------------------
-                // Check if simple identifier or dotted identifier: e.g. [first_name], t.[Name], o.id AS order_id
-                let isSimple = false;
-                let tblPrefix = null;
-                let srcCol = null;
-                let outCol = null;
-
-                // Pattern: IDENTIFIER (optional . IDENTIFIER) (optional AS IDENTIFIER)
+                // Simple Column (1-part, 2-part, 3-part, or 4-part): [db.][schema.][tbl.]col [[AS] alias]
                 let p = 0;
-                let firstIdent = null;
-                let secondIdent = null;
-                let aliasIdent = null;
-
-                if (nonWs[p].type === 'IDENTIFIER') {
-                    firstIdent = nonWs[p].cleanValue || nonWs[p].value.replace(/[`"\[\]]/g, '');
+                const chainParts = [];
+                if (isColNameToken(nonWs[p]) && !cleanTokName(nonWs[p]).startsWith('@')) {
+                    chainParts.push(cleanTokName(nonWs[p]));
                     p++;
-                    if (p < nonWs.length && nonWs[p].type === 'OPERATOR' && nonWs[p].value === '.') {
-                        p++;
-                        if (p < nonWs.length && nonWs[p].type === 'IDENTIFIER') {
-                            secondIdent = nonWs[p].cleanValue || nonWs[p].value.replace(/[`"\[\]]/g, '');
-                            p++;
-                        }
+                    while (p + 1 < nonWs.length && nonWs[p].type === 'OPERATOR' && nonWs[p].value === '.' && isColNameToken(nonWs[p + 1])) {
+                        chainParts.push(cleanTokName(nonWs[p + 1]));
+                        p += 2;
                     }
 
+                    let trailingAlias = null;
                     if (p < nonWs.length && nonWs[p].type === 'KEYWORD' && nonWs[p].value === 'AS') {
                         p++;
                     }
-
-                    if (p < nonWs.length && (nonWs[p].type === 'IDENTIFIER' || nonWs[p].type === 'STRING')) {
-                        aliasIdent = nonWs[p].cleanValue || nonWs[p].value.replace(/[`"'\[\]]/g, '');
+                    if (p < nonWs.length && (isColNameToken(nonWs[p]) || nonWs[p].type === 'STRING')) {
+                        trailingAlias = cleanTokName(nonWs[p]);
                         p++;
                     }
 
-                    if (p === nonWs.length) {
-                        isSimple = true;
-                        if (secondIdent) {
-                            tblPrefix = firstIdent.toLowerCase();
-                            srcCol = secondIdent.toLowerCase();
-                            outCol = (aliasIdent || secondIdent).toLowerCase();
-                        } else {
-                            tblPrefix = null;
-                            srcCol = firstIdent.toLowerCase();
-                            outCol = (aliasIdent || firstIdent).toLowerCase();
-                        }
+                    if (p === nonWs.length && chainParts.length >= 1) {
+                        const srcCol = chainParts[chainParts.length - 1].toLowerCase();
+                        const tblPrefix = chainParts.length >= 2 ? chainParts[chainParts.length - 2].toLowerCase() : null;
+                        const outCol = (tsqlLeadingAlias || trailingAlias || srcCol).toLowerCase();
+                        const sourceColsList = [{ tblPrefix, srcCol }];
+                        cols.push({
+                            name: outCol,
+                            type: 'COL',
+                            tblPrefix: tblPrefix,
+                            srcCol: srcCol,
+                            sourceCols: sourceColsList,
+                            srcCols: sourceColsList
+                        });
+                        continue;
                     }
                 }
 
-                if (isSimple && srcCol) {
-                    const sourceColsList = [{ tblPrefix, srcCol }];
-                    cols.push({
-                        name: outCol,
-                        type: 'COL',
-                        tblPrefix: tblPrefix,
-                        srcCol: srcCol,
-                        sourceCols: sourceColsList,
-                        srcCols: sourceColsList
-                    });
-                    continue;
-                }
-
-                // -------------------------------------------------------------
-                // Complex Expression: CASE, Window functions, Arithmetic, etc.
-                // -------------------------------------------------------------
-                // Check for explicit AS alias at the end of the expression
+                // Complex Expression: CASE, Window functions, Scalar subqueries, Arithmetic, Casts, etc.
                 let exprTokens = nonWs;
-                let explicitAlias = null;
+                let explicitAlias = tsqlLeadingAlias;
 
-                // Look for AS <alias> at the end
-                if (nonWs.length >= 2 && nonWs[nonWs.length - 2].type === 'KEYWORD' && nonWs[nonWs.length - 2].value === 'AS') {
-                    const lastTok = nonWs[nonWs.length - 1];
-                    explicitAlias = lastTok.cleanValue || lastTok.value.replace(/[`"'\[\]]/g, '');
-                    exprTokens = nonWs.slice(0, nonWs.length - 2);
-                } else if (nonWs.length >= 2 && (nonWs[nonWs.length - 1].type === 'IDENTIFIER' || nonWs[nonWs.length - 1].type === 'STRING')) {
-                    // Check if last token is an implicit alias (preceded by closing paren or expression)
-                    const prev = nonWs[nonWs.length - 2];
-                    if (prev.value === ')' || prev.type === 'NUMBER' || prev.type === 'IDENTIFIER' || prev.value === 'END') {
-                        const lastTok = nonWs[nonWs.length - 1];
-                        // Ensure it's not a keyword or operator
-                        if (!['ASC', 'DESC', 'NULLS', 'FIRST', 'LAST', 'END'].includes(lastTok.value.toUpperCase())) {
-                            explicitAlias = lastTok.cleanValue || lastTok.value.replace(/[`"'\[\]]/g, '');
-                            exprTokens = nonWs.slice(0, nonWs.length - 1);
+                if (!explicitAlias) {
+                    if (nonWs.length >= 2 && nonWs[nonWs.length - 2].type === 'KEYWORD' && nonWs[nonWs.length - 2].value === 'AS') {
+                        explicitAlias = cleanTokName(nonWs[nonWs.length - 1]);
+                        exprTokens = nonWs.slice(0, nonWs.length - 2);
+                    } else if (nonWs.length >= 2 && (nonWs[nonWs.length - 1].type === 'IDENTIFIER' || nonWs[nonWs.length - 1].type === 'STRING')) {
+                        const prev = nonWs[nonWs.length - 2];
+                        if (prev.value === ')' || prev.type === 'NUMBER' || prev.type === 'IDENTIFIER' || prev.value === 'END') {
+                            const lastTok = nonWs[nonWs.length - 1];
+                            if (!['ASC', 'DESC', 'NULLS', 'FIRST', 'LAST', 'END'].includes(lastTok.value.toUpperCase())) {
+                                explicitAlias = cleanTokName(lastTok);
+                                exprTokens = nonWs.slice(0, nonWs.length - 1);
+                            }
                         }
                     }
                 }
 
                 const outColName = explicitAlias ? explicitAlias.toLowerCase() : `expr_${cols.length}`;
-
                 const fullExprStr = exprTokens.map(t => t.original || t.value).join(' ');
                 let calcType = 'CALC';
                 if (/\bOVER\s*\(/i.test(fullExprStr)) calcType = 'WINDOW';
-                else if (/\bCASE\s+WHEN\b/i.test(fullExprStr)) calcType = 'CONDITIONAL';
+                else if (/\bCASE\b/i.test(fullExprStr)) calcType = 'CONDITIONAL';
 
-                // Extract underlying column identifiers from the expression tokens
                 const sourceCols = [];
                 const SQL_BUILTIN_FUNCS = new Set([
-                    'ROW_NUMBER', 'RANK', 'DENSE_RANK', 'NTILE', 'COUNT', 'SUM', 'AVG', 'MIN', 'MAX',
-                    'COALESCE', 'ISNULL', 'NULLIF', 'IFNULL', 'NVL', 'CAST', 'CONVERT', 'TRY_CAST',
-                    'DATEADD', 'DATEDIFF', 'DATEPART', 'DATENAME', 'YEAR', 'MONTH', 'DAY', 'GETDATE',
-                    'CURRENT_TIMESTAMP', 'ROUND', 'FLOOR', 'CEILING', 'ABS', 'SIGN', 'CONCAT', 'SUBSTRING',
-                    'LEFT', 'RIGHT', 'LEN', 'LENGTH', 'LOWER', 'UPPER', 'LTRIM', 'RTRIM', 'TRIM',
-                    'CHARINDEX', 'PATINDEX', 'REPLACE', 'STUFF', 'LEAD', 'LAG', 'FIRST_VALUE', 'LAST_VALUE'
+                    'ROW_NUMBER', 'RANK', 'DENSE_RANK', 'NTILE', 'COUNT', 'COUNT_BIG', 'SUM', 'AVG', 'MIN', 'MAX',
+                    'COALESCE', 'ISNULL', 'NULLIF', 'IFNULL', 'NVL', 'IIF', 'CHOOSE', 'CAST', 'CONVERT',
+                    'TRY_CAST', 'TRY_CONVERT', 'PARSE', 'TRY_PARSE', 'DATEADD', 'DATEDIFF', 'DATEDIFF_BIG',
+                    'DATEPART', 'DATENAME', 'DATETRUNC', 'EOMONTH', 'YEAR', 'MONTH', 'DAY', 'GETDATE',
+                    'GETUTCDATE', 'SYSDATETIME', 'CURRENT_TIMESTAMP', 'ROUND', 'FLOOR', 'CEILING', 'ABS',
+                    'SIGN', 'POWER', 'SQRT', 'CONCAT', 'CONCAT_WS', 'STRING_AGG', 'SUBSTRING', 'LEFT', 'RIGHT',
+                    'LEN', 'DATALENGTH', 'LENGTH', 'LOWER', 'UPPER', 'LTRIM', 'RTRIM', 'TRIM', 'FORMAT',
+                    'CHARINDEX', 'PATINDEX', 'REPLACE', 'STUFF', 'LEAD', 'LAG', 'FIRST_VALUE', 'LAST_VALUE',
+                    'NEWID', 'ISNUMERIC', 'ISDATE', 'OBJECT_ID', 'SCOPE_IDENTITY'
+                ]);
+
+                const DATEPART_FUNCS = new Set([
+                    'DATEPART', 'DATEDIFF', 'DATEDIFF_BIG', 'DATEADD', 'DATENAME', 'DATETRUNC'
                 ]);
 
                 const SQL_DATA_TYPES = new Set([
                     'VARCHAR', 'NVARCHAR', 'CHAR', 'NCHAR', 'INT', 'INTEGER', 'BIGINT', 'SMALLINT', 'TINYINT',
                     'DECIMAL', 'NUMERIC', 'FLOAT', 'REAL', 'MONEY', 'SMALLMONEY', 'DATE', 'DATETIME', 'DATETIME2',
-                    'TIME', 'BIT', 'BINARY', 'VARBINARY', 'TEXT', 'NTEXT', 'IMAGE', 'XML', 'JSON'
+                    'SMALLDATETIME', 'DATETIMEOFFSET', 'TIME', 'BIT', 'BINARY', 'VARBINARY', 'TEXT', 'NTEXT',
+                    'IMAGE', 'XML', 'JSON', 'UNIQUEIDENTIFIER', 'SYSNAME', 'SQL_VARIANT', 'HIERARCHYID',
+                    'GEOGRAPHY', 'GEOMETRY'
                 ]);
 
                 for (let k = 0; k < exprTokens.length; k++) {
                     const tok = exprTokens[k];
-                    if (tok.type === 'IDENTIFIER') {
-                        const word = (tok.cleanValue || tok.value).replace(/[`"\[\]]/g, '');
-                        const upper = word.toUpperCase();
 
-                        // Check if preceded by '.' (meaning it is a column with tblPrefix)
-                        if (k >= 2 && exprTokens[k - 1].value === '.' && exprTokens[k - 2].type === 'IDENTIFIER') {
-                            // Already handled when processing the prefix
+                    // Inside scalar subqueries, skip table names & aliases right after FROM / JOIN / APPLY
+                    if (tok.type === 'KEYWORD' && (tok.value === 'FROM' || tok.value === 'JOIN' || tok.value === 'APPLY')) {
+                        let s = k + 1;
+                        while (s < exprTokens.length && isColNameToken(exprTokens[s])) {
+                            s++;
+                            if (s < exprTokens.length && exprTokens[s].value === '.') s++;
+                            else break;
+                        }
+                        if (s < exprTokens.length && exprTokens[s].type === 'KEYWORD' && exprTokens[s].value === 'AS') s++;
+                        if (s < exprTokens.length && exprTokens[s].type === 'IDENTIFIER') s++;
+                        k = s - 1;
+                        continue;
+                    }
+
+                    // Skip datepart unit specifiers e.g. DATEPART(yyyy, col), DATEDIFF(day, a, b)
+                    if (k >= 2 && exprTokens[k - 1].value === '(' &&
+                        DATEPART_FUNCS.has((exprTokens[k - 2].value || '').toUpperCase())) {
+                        continue;
+                    }
+
+                    if (isColNameToken(tok)) {
+                        const firstWord = cleanTokName(tok);
+                        if (firstWord.startsWith('@')) continue;
+
+                        // Consume full dotted chain e.g. a.col or dbo.orders.col
+                        const chain = [firstWord];
+                        let endK = k;
+                        while (endK + 2 < exprTokens.length && exprTokens[endK + 1].value === '.' && isColNameToken(exprTokens[endK + 2])) {
+                            chain.push(cleanTokName(exprTokens[endK + 2]));
+                            endK += 2;
+                        }
+
+                        // Skip function calls e.g. SUM(...), dbo.ufnCalc(...)
+                        if (endK + 1 < exprTokens.length && exprTokens[endK + 1].value === '(') {
+                            k = endK;
                             continue;
                         }
 
-                        // Check if followed by '.' -> tblPrefix.srcCol
-                        if (k + 2 < exprTokens.length && exprTokens[k + 1].value === '.' && exprTokens[k + 2].type === 'IDENTIFIER') {
-                            const pfx = word.toLowerCase();
-                            const sc = (exprTokens[k + 2].cleanValue || exprTokens[k + 2].value).replace(/[`"\[\]]/g, '').toLowerCase();
-                            sourceCols.push({ tblPrefix: pfx, srcCol: sc });
-                            k += 2;
+                        if (chain.length >= 2) {
+                            sourceCols.push({
+                                tblPrefix: chain[chain.length - 2].toLowerCase(),
+                                srcCol: chain[chain.length - 1].toLowerCase()
+                            });
+                            k = endK;
                             continue;
                         }
 
-                        // Standalone identifier: check if it's a function call (followed by '(')
-                        if (k + 1 < exprTokens.length && exprTokens[k + 1].value === '(') {
-                            continue; // function name e.g. SUM(...)
+                        // Standalone single-part identifier (only non-keyword identifiers to avoid SQL syntax noise)
+                        if (tok.type === 'IDENTIFIER') {
+                            const upper = firstWord.toUpperCase();
+                            if (SQL_BUILTIN_FUNCS.has(upper) || SQL_DATA_TYPES.has(upper)) continue;
+                            if (['ASC', 'DESC', 'NULLS', 'FIRST', 'LAST', 'NULL', 'IS', 'MAX'].includes(upper)) continue;
+                            sourceCols.push({ tblPrefix: null, srcCol: firstWord.toLowerCase() });
                         }
-
-                        // Ignore SQL functions, data types, and keywords
-                        if (SQL_BUILTIN_FUNCS.has(upper) || SQL_DATA_TYPES.has(upper)) continue;
-                        if (['ASC', 'DESC', 'NULLS', 'FIRST', 'LAST', 'NULL', 'IS'].includes(upper)) continue;
-
-                        sourceCols.push({ tblPrefix: null, srcCol: word.toLowerCase() });
                     }
                 }
 
@@ -1887,7 +2312,6 @@ const SQLMindMapParser = {
             return extractFromOneSelect(queryStr);
         }
 
-        // Primary arm sets baseline columns
         const primaryCols = extractFromOneSelect(arms[0]);
 
         for (let a = 1; a < arms.length; a++) {
@@ -1940,7 +2364,7 @@ const SQLMindMapParser = {
             this.parseStatement(stmtTokens, result, ddlSchemas);
         }
 
-        // Topological Star Expansion Pass: loop until all '*' are expanded or max 10 passes
+        // Topological Star Expansion Pass (preserving explicit CTE column aliases when present)
         let hasStar = true;
         let passes = 0;
         while (hasStar && passes < 10) {
@@ -1949,36 +2373,43 @@ const SQLMindMapParser = {
             for (const tableName of Object.keys(result.tables)) {
                 const table = result.tables[tableName];
                 if (table.sql) {
-                        table.columns = this.extractSelectColumns(table.sql, result, tableName);
-                        if (result.ctes[tableName]) {
-                            result.ctes[tableName].columns = table.columns;
-                        }
-                        if (table.columns.some(c => c.name === '*')) {
-                            hasStar = true;
-                        }
+                    const extracted = this.extractSelectColumns(table.sql, result, tableName);
+                    if (table.explicitColNames && table.explicitColNames.length > 0) {
+                        extracted.forEach((col, idx) => {
+                            if (idx < table.explicitColNames.length) {
+                                col.name = table.explicitColNames[idx];
+                            }
+                        });
+                    }
+                    table.columns = extracted;
+                    if (result.ctes[tableName]) {
+                        result.ctes[tableName].columns = table.columns;
+                    }
+                    if (table.columns.some(c => c.name === '*')) {
+                        hasStar = true;
                     }
                 }
             }
+        }
 
-        // Lineage Resolution Pass: resolve tblPrefix -> srcTable, populate srcTables, sourceCols & srcCols
+        // Lineage Resolution Pass: resolve tblPrefix -> srcTable using block-scoped aliasMap first
         for (const tableName of Object.keys(result.tables)) {
             const table = result.tables[tableName];
             const localAliasMap = table.aliasMap || result.aliasMap;
 
             if (table.columns) {
                 table.columns.forEach(col => {
-                    // Normalize both sourceCols and srcCols properties
                     if (!col.sourceCols && col.srcCols) col.sourceCols = col.srcCols;
                     if (!col.srcCols && col.sourceCols) col.srcCols = col.sourceCols;
 
                     if (col.tblPrefix) {
-                        col.srcTable = localAliasMap[col.tblPrefix.toLowerCase()] || col.tblPrefix.toLowerCase();
+                        col.srcTable = localAliasMap[col.tblPrefix.toLowerCase()] || result.aliasMap[col.tblPrefix.toLowerCase()] || col.tblPrefix.toLowerCase();
                     }
 
                     if (col.sourceCols) {
                         col.sourceCols.forEach(sc => {
                             if (sc.tblPrefix) {
-                                sc.srcTable = localAliasMap[sc.tblPrefix.toLowerCase()] || sc.tblPrefix.toLowerCase();
+                                sc.srcTable = localAliasMap[sc.tblPrefix.toLowerCase()] || result.aliasMap[sc.tblPrefix.toLowerCase()] || sc.tblPrefix.toLowerCase();
                             }
                         });
                         col.srcTables = col.sourceCols.map(sc => sc.srcTable).filter(Boolean);
@@ -1987,7 +2418,7 @@ const SQLMindMapParser = {
                     if (col.unionSources) {
                         col.unionSources.forEach(us => {
                             if (us.tblPrefix) {
-                                us.srcTable = localAliasMap[us.tblPrefix.toLowerCase()] || us.tblPrefix.toLowerCase();
+                                us.srcTable = localAliasMap[us.tblPrefix.toLowerCase()] || result.aliasMap[us.tblPrefix.toLowerCase()] || us.tblPrefix.toLowerCase();
                             }
                         });
                         if (!col.srcTables) col.srcTables = [];
@@ -2018,31 +2449,45 @@ const SQLMindMapParser = {
         const nonDDLStatements = [];
 
         statements.forEach(stmt => {
-            const cleanStmt = stmt.replace(/--.*$/gm, '').replace(/\/\*[\s\S]*?\*\//g, '').trim();
-            if (/^CREATE\s+TABLE/i.test(cleanStmt) || /^ALTER\s+TABLE/i.test(cleanStmt) || /^CREATE\s+UNIQUE\s+(?:NONCLUSTERED\s+|CLUSTERED\s+)?INDEX/i.test(cleanStmt)) {
+            const cleanStmt = this.stripCommentsSafe(stmt).trim();
+            if (!cleanStmt) return;
+
+            const isProgrammableObject = /^(?:CREATE\s+OR\s+ALTER\s+|CREATE\s+|ALTER\s+)(?:VIEW|PROC(?:EDURE)?|FUNCTION)\b/i.test(cleanStmt);
+            if (!isProgrammableObject && /\b(?:CREATE\s+TABLE|ALTER\s+TABLE|CREATE\s+(?:UNIQUE\s+)?(?:NONCLUSTERED\s+|CLUSTERED\s+)?INDEX)\b/i.test(cleanStmt)) {
                 ddlTextAcc += stmt + ';\n';
             } else {
                 nonDDLStatements.push(stmt);
             }
         });
 
-        // 1. Parse DDL first to establish schemas
-        globalRegistry.tables = this.parseDDL(ddlTextAcc);
+        // 1. Parse DDL first: keep full lookup for parseSQL, store deduplicated canonical tables in registry.tables
+        const ddlLookup = this.parseDDL(ddlTextAcc);
+        const seenSchemaObjs = new Set();
+        for (const schemaObj of Object.values(ddlLookup)) {
+            if (seenSchemaObjs.has(schemaObj)) continue;
+            seenSchemaObjs.add(schemaObj);
+            const key = !globalRegistry.tables[schemaObj.name] ? schemaObj.name : (schemaObj.fullName || schemaObj.name);
+            globalRegistry.tables[key] = schemaObj;
+        }
 
-        // 2. Parse Views, Stored Procedures, Functions, and ETL Flows
+        const isExternalDependency = (t, ownerName, parsedObj) => {
+            if (!t || t === 'main_query_output' || t === ownerName) return false;
+            if (t.startsWith('#') || t.startsWith('@')) return false;
+            const ent = parsedObj && parsedObj.tables ? parsedObj.tables[t] : null;
+            if (ent && (ent.type === 'cte' || ent.type === 'output' || ent.type === 'temp_table')) return false;
+            return true;
+        };
+
+        // 2. Parse Views, Stored Procedures, Functions, and INSERT...SELECT ETL Flows
         nonDDLStatements.forEach((stmt, stmtIndex) => {
-            const cleanStmt = stmt.replace(/--.*$/gm, '').replace(/\/\*[\s\S]*?\*\//g, '').trim();
+            const cleanStmt = this.stripCommentsSafe(stmt).trim();
 
-            // -----------------------------------------------------------------
-            // CREATE [OR ALTER] VIEW [schema].[view] [WITH SCHEMABINDING] [(cols)] AS ...
-            // -----------------------------------------------------------------
             if (/^(?:CREATE\s+OR\s+ALTER\s+|CREATE\s+|ALTER\s+)VIEW\b/i.test(cleanStmt)) {
-                const viewMatch = cleanStmt.match(/(?:CREATE\s+OR\s+ALTER\s+|CREATE\s+|ALTER\s+)VIEW\s+(?:(?:[`"\[\]a-zA-Z0-9_]+)\.)?[`"\[\]]*([a-zA-Z0-9_]+)[`"\[\]]*(?:\s+WITH\s+[a-zA-Z0-9_]+)?(?:\s*\([^)]+\))?\s+AS\s+([\s\S]+)/i);
+                const viewMatch = cleanStmt.match(/^(?:CREATE\s+OR\s+ALTER\s+|CREATE\s+|ALTER\s+)VIEW\s+(?:(?:[`"\[\]a-zA-Z0-9_]+)\.)?[`"\[\]]*([a-zA-Z0-9_]+)[`"\[\]]*(?:\s+WITH\s+[a-zA-Z0-9_,\s]+)?(?:\s*\([^)]+\))?\s+AS\s+([\s\S]+)/i);
                 if (viewMatch) {
                     const viewName = viewMatch[1].toLowerCase();
                     const viewQuery = viewMatch[2];
-
-                    const parsedView = this.parseSQL(viewQuery, globalRegistry.tables);
+                    const parsedView = this.parseSQL(viewQuery, ddlLookup);
 
                     globalRegistry.views[viewName] = {
                         name: viewName,
@@ -2053,7 +2498,7 @@ const SQLMindMapParser = {
                     };
 
                     Object.keys(parsedView.tables).forEach(t => {
-                        if (t !== 'main_query_output' && t !== viewName) {
+                        if (isExternalDependency(t, viewName, parsedView)) {
                             if (!globalRegistry.views[viewName].dependencies.includes(t)) {
                                 globalRegistry.views[viewName].dependencies.push(t);
                             }
@@ -2061,17 +2506,12 @@ const SQLMindMapParser = {
                         }
                     });
                 }
-            }
-            // -----------------------------------------------------------------
-            // CREATE [OR ALTER] PROCEDURE / PROC [schema].[proc] ...
-            // -----------------------------------------------------------------
-            else if (/^(?:CREATE\s+OR\s+ALTER\s+|CREATE\s+|ALTER\s+)PROC(?:EDURE)?\b/i.test(cleanStmt)) {
-                const procMatch = cleanStmt.match(/(?:CREATE\s+OR\s+ALTER\s+|CREATE\s+|ALTER\s+)PROC(?:EDURE)?\s+(?:(?:[`"\[\]a-zA-Z0-9_]+)\.)?[`"\[\]]*([a-zA-Z0-9_]+)[`"\[\]]*([\s\S]+)/i);
+            } else if (/^(?:CREATE\s+OR\s+ALTER\s+|CREATE\s+|ALTER\s+)PROC(?:EDURE)?\b/i.test(cleanStmt)) {
+                const procMatch = cleanStmt.match(/^(?:CREATE\s+OR\s+ALTER\s+|CREATE\s+|ALTER\s+)PROC(?:EDURE)?\s+(?:(?:[`"\[\]a-zA-Z0-9_]+)\.)?[`"\[\]]*([a-zA-Z0-9_]+)[`"\[\]]*([\s\S]+)/i);
                 if (procMatch) {
                     const procName = procMatch[1].toLowerCase();
                     const body = procMatch[2];
-
-                    const parsedProc = this.parseSQL(body, globalRegistry.tables);
+                    const parsedProc = this.parseSQL(body, ddlLookup);
 
                     globalRegistry.procedures[procName] = {
                         name: procName,
@@ -2081,9 +2521,8 @@ const SQLMindMapParser = {
                         parsedData: parsedProc
                     };
 
-                    // Dependencies from parsedProc tables (excluding internal outputs/temp tables)
                     Object.keys(parsedProc.tables).forEach(t => {
-                        if (t !== 'main_query_output' && t !== procName && !t.startsWith('#')) {
+                        if (isExternalDependency(t, procName, parsedProc)) {
                             if (!globalRegistry.procedures[procName].dependencies.includes(t)) {
                                 globalRegistry.procedures[procName].dependencies.push(t);
                             }
@@ -2091,17 +2530,12 @@ const SQLMindMapParser = {
                         }
                     });
                 }
-            }
-            // -----------------------------------------------------------------
-            // CREATE [OR ALTER] FUNCTION [schema].[func] ...
-            // -----------------------------------------------------------------
-            else if (/^(?:CREATE\s+OR\s+ALTER\s+|CREATE\s+|ALTER\s+)FUNCTION\b/i.test(cleanStmt)) {
-                const funcMatch = cleanStmt.match(/(?:CREATE\s+OR\s+ALTER\s+|CREATE\s+|ALTER\s+)FUNCTION\s+(?:(?:[`"\[\]a-zA-Z0-9_]+)\.)?[`"\[\]]*([a-zA-Z0-9_]+)[`"\[\]]*([\s\S]+)/i);
+            } else if (/^(?:CREATE\s+OR\s+ALTER\s+|CREATE\s+|ALTER\s+)FUNCTION\b/i.test(cleanStmt)) {
+                const funcMatch = cleanStmt.match(/^(?:CREATE\s+OR\s+ALTER\s+|CREATE\s+|ALTER\s+)FUNCTION\s+(?:(?:[`"\[\]a-zA-Z0-9_]+)\.)?[`"\[\]]*([a-zA-Z0-9_]+)[`"\[\]]*([\s\S]+)/i);
                 if (funcMatch) {
                     const funcName = funcMatch[1].toLowerCase();
                     const body = funcMatch[2];
-
-                    const parsedFunc = this.parseSQL(body, globalRegistry.tables);
+                    const parsedFunc = this.parseSQL(body, ddlLookup);
 
                     globalRegistry.functions[funcName] = {
                         name: funcName,
@@ -2112,7 +2546,7 @@ const SQLMindMapParser = {
                     };
 
                     Object.keys(parsedFunc.tables).forEach(t => {
-                        if (t !== 'main_query_output' && t !== funcName && !t.startsWith('#')) {
+                        if (isExternalDependency(t, funcName, parsedFunc)) {
                             if (!globalRegistry.functions[funcName].dependencies.includes(t)) {
                                 globalRegistry.functions[funcName].dependencies.push(t);
                             }
@@ -2120,17 +2554,11 @@ const SQLMindMapParser = {
                         }
                     });
                 }
-            }
-            // -----------------------------------------------------------------
-            // INSERT INTO [schema].[table] ... SELECT ... (ETL steps)
-            // -----------------------------------------------------------------
-            else if (/^(?:WITH\s+[\s\S]+?)?INSERT\s+INTO\b/i.test(cleanStmt)) {
-                const insertMatch = cleanStmt.match(/INSERT\s+INTO\s+(?:(?:[`"\[\]a-zA-Z0-9_]+)\.)?[`"\[\]]*([a-zA-Z0-9_]+)[`"\[\]]*(?:\s*\([^)]+\))?\s+([\s\S]+)/i);
+            } else if (/^(?:;?\s*WITH\s+[\s\S]+?)?\bINSERT\s+INTO\b/i.test(cleanStmt) && /\bSELECT\b/i.test(cleanStmt)) {
+                const insertMatch = cleanStmt.match(/\bINSERT\s+INTO\s+(?:(?:[`"\[\]a-zA-Z0-9_]+)\.)?[`"\[\]]*([a-zA-Z0-9_]+)[`"\[\]]*/i);
                 if (insertMatch) {
                     const targetTable = insertMatch[1].toLowerCase();
-                    const insertQuery = insertMatch[2];
-
-                    const parsedInsert = this.parseSQL(insertQuery, globalRegistry.tables);
+                    const parsedInsert = this.parseSQL(stmt, ddlLookup);
                     const etlName = `etl_load_${targetTable}_${stmtIndex}`;
 
                     globalRegistry.procedures[etlName] = {
@@ -2142,8 +2570,10 @@ const SQLMindMapParser = {
                     };
 
                     Object.keys(parsedInsert.tables).forEach(t => {
-                        if (t !== 'main_query_output' && t !== targetTable) {
-                            globalRegistry.procedures[etlName].dependencies.push(t);
+                        if (isExternalDependency(t, targetTable, parsedInsert)) {
+                            if (!globalRegistry.procedures[etlName].dependencies.includes(t)) {
+                                globalRegistry.procedures[etlName].dependencies.push(t);
+                            }
                             globalRegistry.flows.push({ source: t, target: targetTable, flowType: 'ETL Data Flow' });
                         }
                     });
@@ -2155,53 +2585,63 @@ const SQLMindMapParser = {
     },
 
     // -------------------------------------------------------------------------
-    // 9. Query Columns Extractor for Table Inspector
+    // 9. Query Columns Extractor for Table Inspector (Block-Alias Scoped)
     // -------------------------------------------------------------------------
     extractQueryColumnsForTable(sqlText, tableName, parsedData) {
         const requiredCols = new Set();
         if (!sqlText || !tableName || !parsedData) return requiredCols;
 
         const targetTable = tableName.toLowerCase();
-        const aliases = Object.keys(parsedData.aliasMap).filter(a => parsedData.aliasMap[a] === targetTable);
-        if (!aliases.includes(targetTable)) aliases.push(targetTable);
-
-        let fullSQL = sqlText;
-        if (parsedData.ctes) {
-            Object.values(parsedData.ctes).forEach(cte => {
-                fullSQL += ' ' + (cte.sql || '');
-            });
-        }
-
-        // 1. Matches via alias.column
-        aliases.forEach(alias => {
+        const scanAliasInSQL = (alias, sqlSegment) => {
+            if (!alias || !sqlSegment) return;
             const escapedAlias = alias.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
-            const regex = new RegExp(`\\b${escapedAlias}\\.([a-zA-Z0-9_]+)\\b`, 'gi');
+            const regex = new RegExp(`(?:\\[\\s*${escapedAlias}\\s*\\]|\\b${escapedAlias})\\s*\\.\\s*(?:\\[([^\\]]+)\\]|([a-zA-Z0-9_]+))`, 'gi');
             let match;
-            while ((match = regex.exec(fullSQL)) !== null) {
-                const col = match[1].toLowerCase();
-                if (col !== '*' && !/^(?:select|from|where|join|on|group|by|order|having|as|limit|offset|left|right|inner|outer|cross)$/i.test(col)) {
+            while ((match = regex.exec(sqlSegment)) !== null) {
+                const col = (match[1] || match[2] || '').toLowerCase();
+                if (col && col !== '*' && !/^(?:select|from|where|join|on|group|by|order|having|as|limit|offset|left|right|inner|outer|cross)$/i.test(col)) {
                     requiredCols.add(col);
+                }
+            }
+        };
+
+        // 1. Scan each query block using its own scoped aliasMap (preventing cross-CTE alias collisions)
+        let scannedAnyScopedBlock = false;
+        Object.values(parsedData.tables || {}).forEach(entity => {
+            if (entity.sql && entity.aliasMap) {
+                const blockAliases = Object.keys(entity.aliasMap).filter(a => entity.aliasMap[a] === targetTable);
+                if (blockAliases.length > 0) {
+                    scannedAnyScopedBlock = true;
+                    const cleanSql = this.stripCommentsSafe(entity.sql);
+                    blockAliases.forEach(alias => scanAliasInSQL(alias, cleanSql));
                 }
             }
         });
 
-        // 2. Matches via joins
+        if (!scannedAnyScopedBlock) {
+            const globalAliases = Object.keys(parsedData.aliasMap || {}).filter(a => parsedData.aliasMap[a] === targetTable);
+            if (!globalAliases.includes(targetTable)) globalAliases.push(targetTable);
+            const cleanFull = this.stripCommentsSafe(sqlText);
+            globalAliases.forEach(alias => scanAliasInSQL(alias, cleanFull));
+        }
+
+        // 2. Matches via joins (using block-scoped aliasMap + bracket-aware parser)
         if (parsedData.joins) {
             parsedData.joins.forEach(j => {
                 if (j.source === targetTable || j.target === targetTable) {
-                    const condMatch = j.condition.match(/([a-zA-Z0-9_]+)\.([a-zA-Z0-9_]+)\s*=\s*([a-zA-Z0-9_]+)\.([a-zA-Z0-9_]+)/);
-                    if (condMatch) {
-                        const a1 = condMatch[1].toLowerCase(), c1 = condMatch[2].toLowerCase();
-                        const a2 = condMatch[3].toLowerCase(), c2 = condMatch[4].toLowerCase();
-                        if (aliases.includes(a1)) requiredCols.add(c1);
-                        if (aliases.includes(a2)) requiredCols.add(c2);
-                    }
+                    const localMap = (j.blockOwner && parsedData.tables[j.blockOwner] && parsedData.tables[j.blockOwner].aliasMap) || parsedData.aliasMap || {};
+                    const pairs = this.parseJoinConditionPairs(j.condition);
+                    pairs.forEach(p => {
+                        if ((localMap[p.leftAlias] || p.leftAlias) === targetTable) requiredCols.add(p.leftCol);
+                        if ((localMap[p.rightAlias] || p.rightAlias) === targetTable) requiredCols.add(p.rightCol);
+                    });
                 }
             });
         }
 
         // 3. Matches via parsed entity columns & sourceCols
         Object.values(parsedData.tables).forEach(entity => {
+            const localMap = entity.aliasMap || parsedData.aliasMap || {};
             if (entity.columns) {
                 entity.columns.forEach(col => {
                     if (col.srcTable === targetTable && col.srcCol) {
@@ -2209,9 +2649,8 @@ const SQLMindMapParser = {
                     }
                     if (col.sourceCols) {
                         col.sourceCols.forEach(sc => {
-                            if (sc.srcTable === targetTable && sc.srcCol) {
-                                requiredCols.add(sc.srcCol.toLowerCase());
-                            } else if (sc.tblPrefix && aliases.includes(sc.tblPrefix.toLowerCase()) && sc.srcCol) {
+                            const resolved = sc.srcTable || (sc.tblPrefix ? localMap[sc.tblPrefix.toLowerCase()] : null);
+                            if (resolved === targetTable && sc.srcCol) {
                                 requiredCols.add(sc.srcCol.toLowerCase());
                             }
                         });
@@ -2224,7 +2663,6 @@ const SQLMindMapParser = {
     }
 };
 
-// If in Node environment (for testing)
 if (typeof module !== 'undefined' && module.exports) {
     module.exports = SQLMindMapParser;
 } else if (typeof window !== 'undefined') {

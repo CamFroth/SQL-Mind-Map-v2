@@ -414,4 +414,178 @@ SELECT 1 FROM sync;
             expect(custCols.has('id')).toBe(true);
         });
     });
+
+    // =========================================================================
+    // 9. T-SQL Dialect & Edge-Case Regression Suite
+    // =========================================================================
+    describe('T-SQL Dialect & Scoping Regressions', () => {
+        test('recurses into derived tables, OUTER APPLY subqueries, and PIVOT sources', () => {
+            const derivedSql = `
+                SELECT d.id, b.name
+                FROM (SELECT id, cust_id FROM orders) d
+                JOIN (SELECT id, name FROM customers) b ON d.cust_id = b.id;
+            `;
+            const parsedDerived = SQLMindMapParser.parseSQL(derivedSql);
+            expect(parsedDerived.tables.orders).toBeDefined();
+            expect(parsedDerived.tables.customers).toBeDefined();
+            expect(parsedDerived.joins.some(j => j.source === 'orders' && j.target === 'customers')).toBe(true);
+
+            const applySql = `
+                SELECT c.id, oa.last_order
+                FROM customers c
+                OUTER APPLY (
+                    SELECT TOP 1 o.order_date AS last_order
+                    FROM orders o
+                    WHERE o.cust_id = c.id
+                    ORDER BY o.order_date DESC
+                ) oa;
+            `;
+            const parsedApply = SQLMindMapParser.parseSQL(applySql);
+            expect(parsedApply.tables.orders).toBeDefined();
+            expect(parsedApply.flows.some(f => f.source === 'orders' && f.target === 'main_query_output')).toBe(true);
+
+            const pivotSql = `
+                SELECT vendor_id, [250] AS emp1, [251] AS emp2
+                FROM (
+                    SELECT purchase_order_id, employee_id, vendor_id
+                    FROM purchasing.purchase_order_header
+                ) p
+                PIVOT (COUNT(purchase_order_id) FOR employee_id IN ([250], [251])) AS pvt;
+            `;
+            const parsedPivot = SQLMindMapParser.parseSQL(pivotSql);
+            expect(parsedPivot.tables.purchase_order_header).toBeDefined();
+        });
+
+        test('does not invent COMMA JOINs or fake sourceCols for scalar and EXISTS subqueries', () => {
+            const sql = `
+                SELECT c.id, (SELECT MAX(o.dt) FROM orders o WHERE o.cid = c.id) AS last_dt
+                FROM customers c
+                WHERE EXISTS (SELECT 1 FROM payments p WHERE p.cid = c.id);
+            `;
+            const parsed = SQLMindMapParser.parseSQL(sql);
+            expect(parsed.joins.some(j => j.joinType === 'COMMA JOIN')).toBe(false);
+            expect(parsed.tables.orders).toBeDefined();
+            expect(parsed.tables.payments).toBeDefined();
+
+            const lastDt = parsed.tables.main_query_output.columns.find(c => c.name === 'last_dt');
+            const srcColNames = lastDt.sourceCols.map(s => s.srcCol);
+            expect(srcColNames).toContain('dt');
+            expect(srcColNames).not.toContain('orders');
+            expect(srcColNames).not.toContain('o');
+        });
+
+        test('supports T-SQL UPDATE, DELETE, and MERGE statements', () => {
+            const updSql = 'UPDATE t SET t.val = s.val FROM dbo.target_tbl t INNER JOIN dbo.source_tbl s ON t.id = s.id;';
+            const parsedUpd = SQLMindMapParser.parseSQL(updSql);
+            expect(parsedUpd.tables.target_tbl).toBeDefined();
+            expect(parsedUpd.tables.source_tbl).toBeDefined();
+            expect(parsedUpd.flows.some(f => f.source === 'source_tbl' && f.target === 'target_tbl')).toBe(true);
+
+            const mergeSql = `
+                MERGE INTO dbo.dim_customer AS tgt
+                USING dbo.stg_customer AS src ON tgt.id = src.id
+                WHEN MATCHED THEN UPDATE SET tgt.name = src.name;
+            `;
+            const parsedMerge = SQLMindMapParser.parseSQL(mergeSql);
+            expect(parsedMerge.tables.dim_customer).toBeDefined();
+            expect(parsedMerge.tables.stg_customer).toBeDefined();
+            expect(parsedMerge.flows.some(f => f.source === 'stg_customer' && f.target === 'dim_customer')).toBe(true);
+        });
+
+        test('does not break semicolon splitting after BEGIN TRAN / BEGIN TRANSACTION', () => {
+            const sql = 'BEGIN TRAN;\nCREATE TABLE t1 (id INT);\nCOMMIT TRAN;\nCREATE TABLE t2 (id INT);';
+            const stmts = SQLMindMapParser.splitBulkScript(sql);
+            expect(stmts.length).toBe(4);
+        });
+
+        test('parses T-SQL col_alias = expr and SELECT @var = expr without polluting sourceCols', () => {
+            const sql = 'SELECT full_name = c.first_name + c.last_name, simple_eq = c.id, @total = SUM(c.spend) FROM customers c;';
+            const parsed = SQLMindMapParser.parseSQL(sql);
+            const cols = parsed.tables.main_query_output.columns;
+
+            const fnCol = cols.find(c => c.name === 'full_name');
+            expect(fnCol).toBeDefined();
+            expect(fnCol.sourceCols.map(s => s.srcCol)).toEqual(['first_name', 'last_name']);
+
+            const eqCol = cols.find(c => c.name === 'simple_eq');
+            expect(eqCol).toBeDefined();
+            expect(eqCol.srcCol).toBe('id');
+            expect(eqCol.srcTable).toBe('customers');
+
+            const varCol = cols.find(c => c.name === 'total');
+            expect(varCol).toBeDefined();
+            expect(varCol.sourceCols.map(s => s.srcCol)).toEqual(['spend']);
+        });
+
+        test('preserves explicit CTE column names while retaining upstream column lineage', () => {
+            const sql = 'WITH c (renamed_a, renamed_b) AS (SELECT t.a, t.b FROM base_tbl t) SELECT renamed_a, renamed_b FROM c;';
+            const parsed = SQLMindMapParser.parseSQL(sql);
+            const cteCols = parsed.tables.c.columns;
+            expect(cteCols.map(c => c.name)).toEqual(['renamed_a', 'renamed_b']);
+            expect(cteCols[0].srcCol).toBe('a');
+            expect(cteCols[0].srcTable).toBe('base_tbl');
+        });
+
+        test('handles nested T-SQL block comments and comments inside string literals', () => {
+            const nested = '/* outer /* inner */ SELECT * FROM ghost_table */ SELECT id FROM real_table;';
+            const parsed = SQLMindMapParser.parseSQL(nested);
+            expect(parsed.tables.ghost_table).toBeUndefined();
+            expect(parsed.tables.real_table).toBeDefined();
+
+            const viewWithStr = "CREATE VIEW v_test AS SELECT 'hello -- FROM fake_tbl' AS greeting, '/* not comment */' AS c2 FROM real_tbl;";
+            const reg = SQLMindMapParser.processBulkScript([viewWithStr]);
+            expect(reg.views.v_test).toBeDefined();
+            expect(reg.views.v_test.dependencies).toEqual(['real_tbl']);
+        });
+
+        test('handles 3-part column references, bracketed ON predicates, TVF aliases, and XML .nodes()', () => {
+            const threePart = 'SELECT dbo.customers.id, dbo.orders.total FROM [dbo].[customers] JOIN [dbo].[orders] ON [dbo].[customers].[id] = [dbo].[orders].[cust_id];';
+            const p1 = SQLMindMapParser.parseSQL(threePart);
+            expect(p1.joins[0].source).toBe('customers');
+            expect(p1.joins[0].target).toBe('orders');
+            expect(p1.tables.main_query_output.columns.map(c => c.name)).toEqual(['id', 'total']);
+            expect(p1.tables.main_query_output.columns[0].srcTable).toBe('customers');
+
+            const tvfAndXml = `
+                SELECT p.id, c.first_name
+                FROM Person.Person p
+                CROSS APPLY dbo.ufnGetContactInformation(p.id) c
+                CROSS APPLY p.Demographics.nodes('declare namespace ns="http://x"; /ns:IndividualSurvey') AS ref(Pref);
+            `;
+            const p2 = SQLMindMapParser.parseSQL(tvfAndXml);
+            expect(p2.tables.nodes).toBeUndefined();
+            expect(p2.tables.ufngetcontactinformation).toBeDefined();
+            const fnCol = p2.tables.main_query_output.columns.find(c => c.name === 'first_name');
+            expect(fnCol.srcTable).toBe('ufngetcontactinformation');
+        });
+
+        test('handles SSMS bracketed types, [Key]/[Index] columns, computed columns, and DATEPART units', () => {
+            const ddl = `
+                CREATE TABLE [dbo].[DimItem] (
+                    [Key] [int] NOT NULL,
+                    [Index] [nvarchar](100) NULL,
+                    [LineTotal] AS ([Qty] * [Price]) PERSISTED
+                );
+            `;
+            const schemas = SQLMindMapParser.parseDDL(ddl);
+            expect(schemas.dimitem.columns.map(c => c.name)).toEqual(['key', 'index', 'linetotal']);
+            expect(schemas.dimitem.columns.map(c => c.type)).toEqual(['INT', 'NVARCHAR(100)', 'COMPUTED']);
+
+            const dp = SQLMindMapParser.parseSQL('SELECT DATEPART(yyyy, a.created_at) AS yr FROM tbl a;');
+            expect(dp.tables.main_query_output.columns[0].sourceCols.map(s => s.srcCol)).toEqual(['created_at']);
+        });
+
+        test('isolates reused aliases across multiple CTEs', () => {
+            const sql = `
+                WITH c1 AS (SELECT a.col_one FROM tbl_one a),
+                     c2 AS (SELECT a.col_two FROM tbl_two a)
+                SELECT x.col_one, y.col_two FROM c1 x JOIN c2 y ON x.col_one = y.col_two;
+            `;
+            const parsed = SQLMindMapParser.parseSQL(sql);
+            const t1Cols = SQLMindMapParser.extractQueryColumnsForTable(sql, 'tbl_one', parsed);
+            const t2Cols = SQLMindMapParser.extractQueryColumnsForTable(sql, 'tbl_two', parsed);
+            expect(Array.from(t1Cols)).toEqual(['col_one']);
+            expect(Array.from(t2Cols)).toEqual(['col_two']);
+        });
+    });
 });

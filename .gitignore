@@ -1,1 +1,7 @@
 node_modules/
+coverage/
+*.log
+diff_*.txt
+out*.json
+test_diff*.js
+test_trace*.js

@@ -1,10 +1,11 @@
-const CACHE_NAME = 'sql-mind-map-v1';
+const CACHE_NAME = 'sql-mind-map-v2';
 const ASSETS_TO_CACHE = [
   './',
   './index.html',
   './styles.css',
   './app.js',
   './parser.js',
+  './presets.js',
   './manifest.json'
 ];
 
