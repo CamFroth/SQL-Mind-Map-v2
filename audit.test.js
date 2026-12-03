@@ -219,6 +219,87 @@ WHERE t.reading > 10
             expect(semRules).toContain('Legacy Comma Join');
             expect(semRules).toContain('Join Key Type Mismatch (CONVERT_IMPLICIT)');
         });
+
+        test('flags Non-Existent Column on DDL base tables, CTEs, unqualified references, and inline CREATE TABLE while suggesting close matches and marking missing columns downstream', () => {
+            const ddl = `
+CREATE TABLE customers (
+    customer_id INT PRIMARY KEY,
+    first_name VARCHAR(60),
+    last_name VARCHAR(60),
+    email VARCHAR(150)
+);`;
+            const sql = `WITH cust_step AS (
+    SELECT
+        c.customer_id,
+        c.fist_name,
+        c.ghost_field AS aliased_ghost
+    FROM customers c
+    WHERE c.non_existent_filter = 1
+)
+SELECT
+    cs.customer_id,
+    cs.fist_name,
+    cs.aliased_ghost,
+    cs.not_projected_in_cte
+FROM cust_step cs;`;
+
+            const ddlSchemas = SQLMindMapParser.parseDDL(ddl);
+            const parsed = SQLMindMapParser.parseSQL(sql, ddlSchemas);
+            const res = SQLMindMapAudit.auditSQL(sql, parsed, ddlSchemas);
+
+            const missingFindings = res.byCategory.semantics.filter(f => f.rule === 'Non-Existent Column');
+            const missingCols = missingFindings.map(f => f.column);
+
+            // Caught missing columns on base table `customers` (SELECT + WHERE) AND missing column on CTE `cust_step`!
+            expect(missingCols).toContain('fist_name');
+            expect(missingCols).toContain('ghost_field');
+            expect(missingCols).toContain('non_existent_filter');
+            expect(missingCols).toContain('not_projected_in_cte');
+
+            // Typo suggestion recommends `first_name` for `fist_name`
+            const typoFinding = missingFindings.find(f => f.column === 'fist_name');
+            expect(typoFinding.severity).toBe('high');
+            expect(typoFinding.suggestion).toMatch(/first_name/);
+
+            // Missing columns are marked `isMissing: true` both on the CTE and propagated down to Final Query Result
+            expect(parsed.tables.cust_step.columns.find(c => c.name === 'fist_name').isMissing).toBe(true);
+            expect(parsed.tables.main_query_output.columns.find(c => c.name === 'fist_name').isMissing).toBe(true);
+            expect(parsed.tables.main_query_output.columns.find(c => c.name === 'aliased_ghost').isMissing).toBe(true);
+            expect(parsed.tables.main_query_output.columns.find(c => c.name === 'not_projected_in_cte').isMissing).toBe(true);
+            expect(parsed.tables.main_query_output.columns.find(c => c.name === 'customer_id').isMissing).toBe(false);
+        });
+
+        test('flags unqualified non-existent columns when all tables in scope have DDL, without false-positiving when a DDL-less table or derived subquery alias is in scope', () => {
+            const sqlWithInlineDDL = `
+CREATE TABLE products (product_id INT PRIMARY KEY, product_name VARCHAR(100), price DECIMAL(10,2));
+SELECT product_id, missing_unqualified_col
+FROM products
+ORDER BY product_id;`;
+
+            const res1 = runAudit(sqlWithInlineDDL);
+            const m1 = res1.byCategory.semantics.filter(f => f.rule === 'Non-Existent Column');
+            expect(m1.length).toBe(1);
+            expect(m1[0].column).toBe('missing_unqualified_col');
+
+            // Joined with an unknown (no-DDL) table -> unqualified column could come from unknown_tbl, so 0 false positives
+            const sqlOpenWorld = `
+CREATE TABLE products (product_id INT PRIMARY KEY, product_name VARCHAR(100));
+SELECT product_id, external_col
+FROM products p
+INNER JOIN unknown_tbl u ON p.product_id = u.product_id;`;
+
+            const res2 = runAudit(sqlOpenWorld);
+            expect(res2.byCategory.semantics.filter(f => f.rule === 'Non-Existent Column').length).toBe(0);
+
+            // Derived subquery computing new alias `computed_total` must not false-positive against `products`
+            const sqlDerived = `
+CREATE TABLE products (product_id INT PRIMARY KEY, price DECIMAL(10,2));
+SELECT sub.product_id, sub.computed_total
+FROM (SELECT p.product_id, SUM(p.price) AS computed_total FROM products p GROUP BY p.product_id) sub;`;
+
+            const res3 = runAudit(sqlDerived);
+            expect(res3.byCategory.semantics.filter(f => f.rule === 'Non-Existent Column').length).toBe(0);
+        });
     });
 });
 

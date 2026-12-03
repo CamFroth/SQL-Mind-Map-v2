@@ -2,6 +2,12 @@ let currentBulkRegistry = null;
 let currentParsedData = null;
 let currentAuditResult = null;
 let currentDDLSchemas = {};
+let currentWorkspaceResult = null;
+let savedQueries = [];
+let nextQuerySeq = 1;
+let editingQueryId = null;
+let isQueryEditorOpen = true;
+let ddlViewsExpanded = false;
 let currentEngine = 'svg';
 
 // Canvas Pan & Zoom & Drag State
@@ -368,9 +374,9 @@ function generateTableSourcesReport(parsedData, sqlText) {
     const baseTables = [];
 
     Object.entries(parsedData.tables).forEach(([key, entity]) => {
-        if (entity.type !== 'table') return;
+        if (entity.type !== 'table' && entity.type !== 'view') return;
 
-        // Columns used from this table across the query
+        // Columns used from this table/view across the query
         const usedColumns = SQLMindMapParser.extractQueryColumnsForTable(sqlText, key, parsedData);
 
         // DDL-defined columns (if CREATE TABLE was provided)
@@ -397,11 +403,12 @@ function generateTableSourcesReport(parsedData, sqlText) {
                 blockOwner: j.blockOwner
             }));
 
-        // Downstream consumers — which CTEs or output reference this table
+        // Downstream consumers — which CTEs, views, tables, or output reference this table
         const consumers = parsedData.flows
             .filter(f => f.source === key)
             .map(f => ({
-                name: f.target,
+                name: parsedData.tables[f.target] ? parsedData.tables[f.target].name : f.target,
+                key: f.target,
                 type: parsedData.tables[f.target] ? parsedData.tables[f.target].type : 'unknown',
                 flowType: f.flowType
             }));
@@ -422,6 +429,7 @@ function generateTableSourcesReport(parsedData, sqlText) {
 
         baseTables.push({
             name: key,
+            entityType: entity.type,
             hasDDL: entity.hasDDL || false,
             totalDDLColumns: ddlColumns.length,
             usedColumns: Array.from(usedColumns),
@@ -491,10 +499,11 @@ function renderTableSourcesReportHTML(report) {
             ` <span style="font-size: 11px; color: #64748B; font-weight: normal;">(aliases: ${escapeHTML(tbl.aliases.join(', '))})</span>` :
             '';
 
+        const typeTag = tbl.entityType === 'view' ? 'VIEW' : 'BASE TABLE';
         html += `<div class="tsr-table-section">`;
         html += `<div class="tsr-table-header">
             <span class="tsr-table-name">${escapeHTML(tbl.name.toUpperCase())}</span>
-            <span class="tsr-badge tsr-badge-table">BASE TABLE</span>
+            <span class="tsr-badge tsr-badge-table">${typeTag}</span>
             ${ddlBadge}
             ${aliasText}
         </div>`;
@@ -558,8 +567,8 @@ function renderTableSourcesReportHTML(report) {
         html += `<div class="tsr-detail-box-title">Downstream Consumers (${tbl.consumers.length})</div>`;
         if (tbl.consumers.length > 0) {
             tbl.consumers.forEach(c => {
-                const typeLabel = c.type === 'cte' ? 'CTE' : (c.type === 'output' ? 'OUTPUT' : 'TABLE');
-                const displayName = c.name === 'main_query_output' ? 'Final Query Output' : c.name;
+                const typeLabel = c.type === 'cte' ? 'CTE' : (c.type === 'output' ? 'OUTPUT' : (c.type === 'view' ? 'VIEW' : 'TABLE'));
+                const displayName = (c.key === 'main_query_output' || c.name === 'main_query_output') ? 'Final Query Output' : c.name;
                 html += `<span class="tsr-consumer-tag">${escapeHTML(typeLabel)}: ${escapeHTML(displayName)}</span>`;
             });
         } else {
@@ -640,7 +649,7 @@ function renderMindMap(parsedData, keepExistingPositions = false) {
     const cyContainer = document.getElementById('cy-canvas');
     const emptyState = document.getElementById('canvas-empty-state');
 
-    const totalTables = Object.values(parsedData.tables).filter(t => t.type === 'table').length;
+    const totalTables = Object.values(parsedData.tables).filter(t => t.type === 'table' || t.type === 'view').length;
     const totalCTEs = Object.keys(parsedData.ctes).length;
     const totalJoins = parsedData.joins.length;
     let totalColumns = 0;
@@ -798,24 +807,30 @@ function renderNativeSVGCanvas(parsedData, keepExistingPositions = false) {
     const getDepth = (key, visited = new Set()) => {
         if (depthCache[key] !== undefined) return depthCache[key];
         const entity = parsedData.tables[key];
-        if (!entity || entity.type === 'table') {
+        if (!entity) {
+            depthCache[key] = 0;
+            return 0;
+        }
+        const upstreamKeys = parsedData.flows
+            .filter(f => f.target === key && f.source !== key && parsedData.tables[f.source])
+            .map(f => f.source);
+
+        if (entity.type === 'table' && upstreamKeys.length === 0) {
             depthCache[key] = 0;
             return 0;
         }
         if (visited.has(key)) return 0; // avoid dependency cycles
         visited.add(key);
 
-        const upstreamKeys = parsedData.flows.filter(f => f.target === key).map(f => f.source);
         let maxUpstreamDepth = -1;
         upstreamKeys.forEach(upKey => {
-            if (upKey !== key && parsedData.tables[upKey]) {
-                const d = getDepth(upKey, new Set(visited));
-                if (d > maxUpstreamDepth) maxUpstreamDepth = d;
-            }
+            const d = getDepth(upKey, new Set(visited));
+            if (d > maxUpstreamDepth) maxUpstreamDepth = d;
         });
 
         let calculated = maxUpstreamDepth + 1;
         if (entity.type === 'cte' && calculated < 1) calculated = 1;
+        if (entity.type === 'view' && calculated < 1) calculated = 1;
         if (entity.type === 'output' && calculated < 1) calculated = 2;
 
         depthCache[key] = calculated;
@@ -1115,15 +1130,15 @@ function renderNativeSVGCanvas(parsedData, keepExistingPositions = false) {
                             scTbl = f.source;
                         }
                         if (scTbl === f.source || (!scTbl && matchesSource)) {
-                            colPairs.push({ srcCol: sc.srcCol, tgtCol: tgtCol.name });
+                            colPairs.push({ srcCol: sc.srcCol, tgtCol: tgtCol.name, isMissing: !!tgtCol.isMissing });
                         }
                     });
                 } else if (matchesSource && tgtCol.srcCol) {
-                    colPairs.push({ srcCol: tgtCol.srcCol, tgtCol: tgtCol.name });
+                    colPairs.push({ srcCol: tgtCol.srcCol, tgtCol: tgtCol.name, isMissing: !!tgtCol.isMissing });
                 } else if (!tgtCol.srcTable && (!tgtCol.srcTables || tgtCol.srcTables.length === 0) && parsedData.tables[f.source] && parsedData.tables[f.source].columns) {
                     const hasCol = parsedData.tables[f.source].columns.some(c => c.name.toLowerCase() === (tgtCol.srcCol || tgtCol.name).toLowerCase());
                     if (hasCol) {
-                        colPairs.push({ srcCol: tgtCol.srcCol || tgtCol.name, tgtCol: tgtCol.name });
+                        colPairs.push({ srcCol: tgtCol.srcCol || tgtCol.name, tgtCol: tgtCol.name, isMissing: !!tgtCol.isMissing });
                     }
                 }
             });
@@ -1166,9 +1181,9 @@ function renderNativeSVGCanvas(parsedData, keepExistingPositions = false) {
 
                 const path = document.createElementNS(svgNS, 'path');
                 path.setAttribute('d', pathD);
-                path.setAttribute('stroke', flowColor);
+                path.setAttribute('stroke', pair.isMissing ? '#B42318' : flowColor);
                 path.setAttribute('stroke-width', '2');
-                path.setAttribute('stroke-dasharray', '5,5');
+                path.setAttribute('stroke-dasharray', pair.isMissing ? '3,3' : '5,5');
                 path.setAttribute('fill', 'none');
                 path.setAttribute('marker-end', `url(#${markerId})`);
                 path.style.cursor = 'pointer';
@@ -1264,8 +1279,8 @@ function renderNativeSVGCanvas(parsedData, keepExistingPositions = false) {
         g.style.transition = 'opacity 0.15s ease, filter 0.15s ease';
 
         const nodeColor = getEntityColor(key, parsedData, idx);
-        let borderColor = entity.type === 'output' ? '#CC4400' : nodeColor;
-        let badge = entity.type === 'table' ? '[TABLE]' : (entity.type === 'cte' ? '[CTE]' : (entity.type === 'temp_table' ? '[TEMP]' : '[OUTPUT]'));
+        let borderColor = entity.type === 'output' ? '#CC4400' : (entity.type === 'view' ? '#0F766E' : nodeColor);
+        let badge = entity.type === 'table' ? '[TABLE]' : (entity.type === 'cte' ? '[CTE]' : (entity.type === 'view' ? '[VIEW]' : (entity.type === 'temp_table' ? '[TEMP]' : '[OUTPUT]')));
 
         const shadow = document.createElementNS(svgNS, 'rect');
         shadow.setAttribute('x', pos.x + 3);
@@ -1328,13 +1343,17 @@ function renderNativeSVGCanvas(parsedData, keepExistingPositions = false) {
             colText.setAttribute('y', rowY);
             colText.setAttribute('font-family', 'Consolas, monospace');
             colText.setAttribute('font-size', '11');
-            colText.setAttribute('fill', '#222222');
-            let prefix = col.isPK ? (col.isCompositePK ? 'CPK ' : 'PK ') : (col.isFK ? 'FK ' : '   ');
+            colText.setAttribute('fill', col.isMissing ? '#B42318' : '#222222');
+            if (col.isMissing) {
+                colText.setAttribute('font-weight', 'bold');
+            }
+            let prefix = col.isMissing ? '!  ' : (col.isPK ? (col.isCompositePK ? 'CPK ' : 'PK ') : (col.isFK ? 'FK ' : '   '));
             let renameSuffix = '';
             if (col.srcCol && col.srcCol.toLowerCase() !== col.name.toLowerCase()) {
                 renameSuffix = ` (← ${col.tblPrefix ? col.tblPrefix + '.' : ''}${col.srcCol})`;
             }
-            colText.textContent = `${prefix}${col.name}${renameSuffix} [${col.type}]`;
+            const typeBadgeText = col.isMissing ? 'MISSING' : col.type;
+            colText.textContent = `${prefix}${col.name}${renameSuffix} [${typeBadgeText}]`;
             g.appendChild(colText);
         });
 
@@ -1588,14 +1607,15 @@ function populateNodeInspector(entity, nodeId) {
     const inspector = document.getElementById('inspector-content');
     if (!inspector || !entity) return;
 
-    let typeBadge = entity.type === 'table' ? 'Table' : (entity.type === 'cte' ? 'CTE' : (entity.type === 'temp_table' ? 'Temp Table' : 'Output'));
+    let typeBadge = entity.type === 'table' ? 'Table' : (entity.type === 'cte' ? 'CTE' : (entity.type === 'view' ? 'View' : (entity.type === 'temp_table' ? 'Temp Table' : 'Output')));
     const colCount = entity.columns ? entity.columns.length : 0;
+    const definedInMeta = entity.definedIn ? ` &middot; Defined in: ${escapeHTML(entity.definedIn)}` : '';
 
     let html = `
         <div class="inspector-header-bar">
             <div>
                 <div class="inspector-entity-name">${escapeHTML(entity.name)}</div>
-                <div class="inspector-meta">${typeBadge} &middot; ${colCount} column${colCount === 1 ? '' : 's'}</div>
+                <div class="inspector-meta">${typeBadge} &middot; ${colCount} column${colCount === 1 ? '' : 's'}${definedInMeta}</div>
             </div>
             <div class="inspector-color-controls">
                 <input type="color" id="inspector-color-picker" value="${getEntityColor(nodeId, currentParsedData)}" title="Node and lineage color" style="width: 32px; height: 32px; padding: 2px; border: 1.5px solid #001F43; border-radius: 4px; cursor: pointer; background: #FFFFFF;">
@@ -1652,11 +1672,11 @@ function populateNodeInspector(entity, nodeId) {
             }
 
             html += `
-                <tr>
+                <tr${col.isMissing ? ' style="background: #FEF3F2;"' : ''}>
                     <td>${keyStr}</td>
-                    <td><strong>${escapeHTML(col.name)}</strong></td>
+                    <td><strong${col.isMissing ? ' style="color: #B42318;"' : ''}>${escapeHTML(col.name)}</strong></td>
                     <td>${sourceInfo}</td>
-                    <td style="font-family: monospace; color: #1E40AF;">${escapeHTML(col.type)}</td>
+                    <td style="font-family: monospace; color: #1E40AF;">${col.isMissing ? '<span class="sev-pill sev-high">MISSING</span>' : escapeHTML(col.type)}</td>
                     <td style="font-size: 11px;">${escapeHTML(col.references || '-')}</td>
                 </tr>
             `;
@@ -1666,7 +1686,7 @@ function populateNodeInspector(entity, nodeId) {
         html += `<p style="padding: 8px; color: #64748B; font-size: 11px;">No columns loaded. Add DDL in the DDL Schema tab or double-click the table node.</p>`;
     }
 
-    if (entity.type === 'cte' || entity.type === 'output') {
+    if (entity.type === 'cte' || entity.type === 'output' || entity.type === 'view') {
         html += `<div class="inspector-section-title">Base Table Lineage</div>`;
         if (entity.columns && entity.columns.length > 0) {
             html += `
@@ -1894,7 +1914,19 @@ function submitDDLModal() {
         return;
     }
 
-    const sqlText = document.getElementById('sql-input') ? document.getElementById('sql-input').value : '';
+    const activeSqlText = document.getElementById('sql-input') ? document.getElementById('sql-input').value : '';
+    const sqlParts = [activeSqlText];
+    if (Array.isArray(savedQueries)) {
+        savedQueries.forEach(q => {
+            if (q && q.sql && q.id !== editingQueryId) sqlParts.push(q.sql);
+        });
+    }
+    if (currentWorkspaceResult && Array.isArray(currentWorkspaceResult.units)) {
+        currentWorkspaceResult.units.forEach(u => {
+            if (u && u.kind === 'view' && u.sql) sqlParts.push(u.sql);
+        });
+    }
+    const sqlText = sqlParts.filter(Boolean).join('\n;\n');
     const requiredCols = SQLMindMapParser.extractQueryColumnsForTable(sqlText, currentModalTableName, currentParsedData);
     const definedColNames = new Set(parsedSchema.columns.map(c => c.name.toLowerCase()));
 
@@ -1948,10 +1980,11 @@ document.addEventListener('DOMContentLoaded', () => {
             const targetEl = document.getElementById(targetId);
             if (targetEl) targetEl.classList.add('active');
 
-            if (targetId === 'view-tab-svg' || targetId === 'tab-sql') {
+            if (targetId === 'view-tab-svg' || targetId === 'sql-tab') {
                 const ddlVal = document.getElementById('ddl-input') ? document.getElementById('ddl-input').value : '';
-                const sqlVal = document.getElementById('sql-input') ? document.getElementById('sql-input').value.trim() : '';
-                if (sqlVal && currentParsedData && ddlVal !== lastParsedDDLText) {
+                renderDDLViewsSection(ddlVal);
+                const queriesForParse = getWorkspaceQueriesForParse();
+                if (queriesForParse.length > 0 && currentParsedData && ddlVal !== lastParsedDDLText) {
                     lastParsedDDLText = ddlVal;
                     runEngineSafe('svg');
                 }
@@ -1961,9 +1994,17 @@ document.addEventListener('DOMContentLoaded', () => {
 
     const ddlBoxEl = document.getElementById('ddl-input');
     if (ddlBoxEl) {
+        let ddlDebounceTimer = null;
+        ddlBoxEl.addEventListener('input', () => {
+            clearTimeout(ddlDebounceTimer);
+            ddlDebounceTimer = setTimeout(() => {
+                renderDDLViewsSection(ddlBoxEl.value);
+            }, 220);
+        });
         ddlBoxEl.addEventListener('change', () => {
-            const sqlVal = document.getElementById('sql-input') ? document.getElementById('sql-input').value.trim() : '';
-            if (sqlVal && currentParsedData) {
+            renderDDLViewsSection(ddlBoxEl.value);
+            const queriesForParse = getWorkspaceQueriesForParse();
+            if (queriesForParse.length > 0 || currentParsedData) {
                 lastParsedDDLText = ddlBoxEl.value;
                 runEngineSafe('svg');
             }
@@ -1982,25 +2023,364 @@ document.addEventListener('DOMContentLoaded', () => {
         }
     }
 
+    function getWorkspaceQueriesForParse() {
+        const sqlEl = document.getElementById('sql-input');
+        const nameEl = document.getElementById('active-query-name');
+        const draftSql = sqlEl ? sqlEl.value : '';
+        const draftName = (nameEl && nameEl.value.trim()) ? nameEl.value.trim() : `Query ${nextQuerySeq}`;
+        const list = [];
+
+        savedQueries.forEach(q => {
+            if (editingQueryId && q.id === editingQueryId && isQueryEditorOpen) {
+                if (draftSql.trim()) {
+                    list.push({ id: q.id, name: draftName, sql: draftSql, isDraft: false });
+                }
+            } else if (q.sql && q.sql.trim()) {
+                list.push({ id: q.id, name: q.name, sql: q.sql, isDraft: false });
+            }
+        });
+
+        if (!editingQueryId && draftSql.trim()) {
+            list.push({ id: 'active_draft', name: draftName, sql: draftSql, isDraft: true });
+        }
+
+        return list;
+    }
+
+    function getCombinedWorkspaceSQL() {
+        const parts = getWorkspaceQueriesForParse().map(q => q.sql);
+        if (currentWorkspaceResult && Array.isArray(currentWorkspaceResult.units)) {
+            currentWorkspaceResult.units.forEach(u => {
+                if (u && u.kind === 'view' && u.sql) parts.push(u.sql);
+            });
+        }
+        return parts.filter(Boolean).join('\n;\n');
+    }
+
+    function syncEditorVisibility() {
+        const editorBox = document.getElementById('active-query-editor');
+        const btnSave = document.getElementById('btn-save-query');
+        const btnCancel = document.getElementById('btn-cancel-query-edit');
+        if (savedQueries.length === 0) {
+            isQueryEditorOpen = true;
+        }
+        if (editorBox) {
+            editorBox.style.display = isQueryEditorOpen ? 'flex' : 'none';
+        }
+        if (btnSave) {
+            btnSave.textContent = editingQueryId ? 'Update Query' : 'Save Query';
+        }
+        if (btnCancel) {
+            btnCancel.style.display = (editingQueryId || savedQueries.length > 0) && isQueryEditorOpen ? 'inline-flex' : 'none';
+        }
+    }
+
+    function startRenamingQueryCard(queryId, titleEl) {
+        const targetQ = savedQueries.find(q => q.id === queryId);
+        if (!targetQ || !titleEl || !titleEl.parentNode) return;
+        const input = document.createElement('input');
+        input.type = 'text';
+        input.className = 'query-card-rename-input';
+        input.value = targetQ.name;
+        input.setAttribute('aria-label', 'Rename query');
+
+        const finishRename = (commit) => {
+            if (!input.parentNode) return;
+            if (commit) {
+                const nextName = input.value.trim();
+                if (nextName) {
+                    targetQ.name = nextName;
+                    if (editingQueryId === queryId) {
+                        const activeNameEl = document.getElementById('active-query-name');
+                        if (activeNameEl) activeNameEl.value = nextName;
+                    }
+                }
+            }
+            renderSavedQueriesList();
+            if (commit) runEngineSafe();
+        };
+
+        input.addEventListener('keydown', (evt) => {
+            if (evt.key === 'Enter') {
+                evt.preventDefault();
+                finishRename(true);
+            } else if (evt.key === 'Escape') {
+                evt.preventDefault();
+                finishRename(false);
+            }
+        });
+        input.addEventListener('blur', () => finishRename(true));
+
+        titleEl.replaceWith(input);
+        input.focus();
+        input.select();
+    }
+
+    function renderSavedQueriesList() {
+        const container = document.getElementById('saved-queries-list');
+        const metaEl = document.getElementById('query-chain-meta');
+        if (metaEl) {
+            const qCount = savedQueries.length;
+            const includedViews = (currentWorkspaceResult && currentWorkspaceResult.includedViewKeys) ?
+                currentWorkspaceResult.includedViewKeys.length :
+                0;
+            const parts = [];
+            if (qCount > 0) parts.push(`${qCount} saved quer${qCount === 1 ? 'y' : 'ies'}`);
+            if (includedViews > 0) parts.push(`${includedViews} view${includedViews === 1 ? '' : 's'} linked`);
+            metaEl.textContent = parts.join(' \u00b7 ');
+        }
+
+        syncEditorVisibility();
+        if (!container) return;
+        container.innerHTML = '';
+
+        const summaryMap = {};
+        if (currentWorkspaceResult && Array.isArray(currentWorkspaceResult.unitSummaries)) {
+            currentWorkspaceResult.unitSummaries.forEach(s => { summaryMap[s.id] = s; });
+        }
+
+        savedQueries.forEach(q => {
+            const card = document.createElement('div');
+            card.className = 'query-card' + (editingQueryId === q.id ? ' editing' : '');
+            card.setAttribute('data-query-id', q.id);
+
+            const summary = summaryMap[q.id];
+            const writesBadges = (summary && summary.writes && summary.writes.length > 0) ?
+                summary.writes.map(w => `<span class="query-target-pill">Defines ${escapeHTML(w)}</span>`).join('') :
+                '';
+            const auditBadge = (summary && summary.findingCount > 0) ?
+                `<span class="sev-pill sev-medium">${summary.findingCount} audit</span>` :
+                '';
+
+            const compactSql = q.sql.replace(/\s+/g, ' ').trim();
+            const preview = compactSql.length > 120 ? compactSql.slice(0, 117) + '...' : compactSql;
+
+            card.innerHTML = `
+                <div class="query-card-header">
+                    <div class="query-card-title-group">
+                        <span class="query-card-title" title="${escapeHTML(q.name)}">${escapeHTML(q.name)}</span>
+                        <div class="query-card-badges">${writesBadges}${auditBadge}</div>
+                    </div>
+                    <div class="query-card-actions">
+                        <button type="button" class="toolbar-btn toolbar-btn-compact btn-edit-saved-query" title="Edit query SQL">${editingQueryId === q.id ? 'Editing' : 'Edit'}</button>
+                        <button type="button" class="toolbar-btn toolbar-btn-compact btn-rename-saved-query" title="Rename query">Rename</button>
+                        <button type="button" class="toolbar-btn toolbar-btn-compact btn-delete-saved-query" title="Delete query">Delete</button>
+                    </div>
+                </div>
+                <div class="query-card-preview">${escapeHTML(preview)}</div>
+            `;
+
+            const titleEl = card.querySelector('.query-card-title');
+            const btnEdit = card.querySelector('.btn-edit-saved-query');
+            const btnRename = card.querySelector('.btn-rename-saved-query');
+            const btnDelete = card.querySelector('.btn-delete-saved-query');
+
+            if (btnEdit) {
+                btnEdit.addEventListener('click', () => {
+                    editingQueryId = q.id;
+                    isQueryEditorOpen = true;
+                    const sqlEl = document.getElementById('sql-input');
+                    const nameEl = document.getElementById('active-query-name');
+                    if (nameEl) nameEl.value = q.name;
+                    if (sqlEl) {
+                        sqlEl.value = q.sql;
+                        sqlEl.focus();
+                    }
+                    renderSavedQueriesList();
+                });
+            }
+
+            if (btnRename) {
+                btnRename.addEventListener('click', () => {
+                    startRenamingQueryCard(q.id, titleEl);
+                });
+            }
+
+            if (btnDelete) {
+                btnDelete.addEventListener('click', () => {
+                    savedQueries = savedQueries.filter(item => item.id !== q.id);
+                    if (editingQueryId === q.id) {
+                        editingQueryId = null;
+                        const sqlEl = document.getElementById('sql-input');
+                        const nameEl = document.getElementById('active-query-name');
+                        if (sqlEl) sqlEl.value = '';
+                        if (nameEl) nameEl.value = `Query ${nextQuerySeq}`;
+                    }
+                    if (savedQueries.length === 0) isQueryEditorOpen = true;
+                    persistentNodePositions = {};
+                    renderSavedQueriesList();
+                    runEngineSafe();
+                });
+            }
+
+            container.appendChild(card);
+        });
+    }
+
+    function renderDDLViewsSection(ddlText) {
+        const section = document.getElementById('ddl-views-section');
+        const listEl = document.getElementById('ddl-views-list');
+        const countEl = document.getElementById('ddl-views-count');
+        const btnToggle = document.getElementById('btn-toggle-ddl-views');
+        const chevronEl = document.getElementById('ddl-views-chevron');
+        if (!section || !listEl) return;
+
+        const ddlObjs = window.SQLMindMapWorkspace ?
+            window.SQLMindMapWorkspace.extractDDLObjects(ddlText || '') :
+            { views: [], ignoredRoutines: [] };
+
+        const views = ddlObjs.views || [];
+        if (countEl) countEl.textContent = String(views.length);
+
+        if (views.length === 0) {
+            section.style.display = 'none';
+            listEl.innerHTML = '';
+            return;
+        }
+
+        section.style.display = 'block';
+        listEl.style.display = ddlViewsExpanded ? 'flex' : 'none';
+        if (btnToggle) btnToggle.setAttribute('aria-expanded', ddlViewsExpanded ? 'true' : 'false');
+        if (chevronEl) chevronEl.textContent = ddlViewsExpanded ? '\u2212' : '+';
+
+        const includedSet = new Set(
+            (currentWorkspaceResult && currentWorkspaceResult.includedViewKeys) ?
+                currentWorkspaceResult.includedViewKeys :
+                []
+        );
+
+        listEl.innerHTML = '';
+        views.forEach(v => {
+            const isRef = includedSet.has(v.key);
+            const card = document.createElement('div');
+            card.className = 'ddl-view-card';
+            card.innerHTML = `
+                <div class="ddl-view-card-header">
+                    <span class="ddl-view-name">${escapeHTML(v.name)}</span>
+                    <span class="ddl-view-status ${isRef ? 'referenced' : 'available'}">${isRef ? 'Referenced' : 'Available'}</span>
+                </div>
+                <pre class="ddl-view-sql">${escapeHTML(v.sql)}</pre>
+            `;
+            listEl.appendChild(card);
+        });
+    }
+
+    function saveActiveQuery(openNextBlank) {
+        const sqlEl = document.getElementById('sql-input');
+        const nameEl = document.getElementById('active-query-name');
+        const sqlText = sqlEl ? sqlEl.value : '';
+        if (!sqlText.trim()) {
+            setStatus('Enter SQL before saving a query.', 'error');
+            return false;
+        }
+
+        let name = (nameEl && nameEl.value.trim()) ? nameEl.value.trim() : '';
+
+        if (editingQueryId) {
+            const existing = savedQueries.find(q => q.id === editingQueryId);
+            if (existing) {
+                existing.name = name || existing.name;
+                existing.sql = sqlText;
+            }
+            editingQueryId = null;
+        } else {
+            const seq = nextQuerySeq++;
+            if (!name) name = `Query ${seq}`;
+            savedQueries.push({
+                id: `q_${seq}`,
+                name: name,
+                sql: sqlText
+            });
+        }
+
+        if (sqlEl) sqlEl.value = '';
+        if (nameEl) nameEl.value = `Query ${nextQuerySeq}`;
+        isQueryEditorOpen = !!openNextBlank;
+        renderSavedQueriesList();
+        runEngineSafe();
+        if (openNextBlank && sqlEl) sqlEl.focus();
+        return true;
+    }
+
+    const btnAddQuery = document.getElementById('btn-add-query');
+    if (btnAddQuery) {
+        btnAddQuery.addEventListener('click', () => {
+            const sqlEl = document.getElementById('sql-input');
+            const nameEl = document.getElementById('active-query-name');
+            if (isQueryEditorOpen && sqlEl && sqlEl.value.trim()) {
+                saveActiveQuery(true);
+                return;
+            }
+            editingQueryId = null;
+            isQueryEditorOpen = true;
+            if (sqlEl) sqlEl.value = '';
+            if (nameEl) nameEl.value = `Query ${nextQuerySeq}`;
+            renderSavedQueriesList();
+            if (sqlEl) sqlEl.focus();
+        });
+    }
+
+    const btnSaveQuery = document.getElementById('btn-save-query');
+    if (btnSaveQuery) {
+        btnSaveQuery.addEventListener('click', () => {
+            saveActiveQuery(false);
+        });
+    }
+
+    const btnCancelQueryEdit = document.getElementById('btn-cancel-query-edit');
+    if (btnCancelQueryEdit) {
+        btnCancelQueryEdit.addEventListener('click', () => {
+            editingQueryId = null;
+            const sqlEl = document.getElementById('sql-input');
+            const nameEl = document.getElementById('active-query-name');
+            if (sqlEl) sqlEl.value = '';
+            if (nameEl) nameEl.value = `Query ${nextQuerySeq}`;
+            isQueryEditorOpen = savedQueries.length === 0;
+            renderSavedQueriesList();
+            runEngineSafe();
+        });
+    }
+
+    const btnToggleDdlViews = document.getElementById('btn-toggle-ddl-views');
+    if (btnToggleDdlViews) {
+        btnToggleDdlViews.addEventListener('click', () => {
+            ddlViewsExpanded = !ddlViewsExpanded;
+            const ddlEl = document.getElementById('ddl-input');
+            renderDDLViewsSection(ddlEl ? ddlEl.value : '');
+        });
+    }
+
     function runEngineSafe() {
         try {
             setStatus('');
 
             const ddlEl = document.getElementById('ddl-input');
-            const sqlEl = document.getElementById('sql-input');
             const ddlText = ddlEl ? ddlEl.value : '';
-            const sqlText = sqlEl ? sqlEl.value : '';
             lastParsedDDLText = ddlText;
 
-            const ddlSchemas = SQLMindMapParser.parseDDL(ddlText);
-            const parsedData = SQLMindMapParser.parseSQL(sqlText, ddlSchemas);
-            currentDDLSchemas = ddlSchemas;
-            currentAuditResult = window.SQLMindMapAudit ?
-                window.SQLMindMapAudit.auditSQL(sqlText, parsedData, ddlSchemas) :
-                null;
-            updateAuditToolbarBadge(currentAuditResult);
-
-            renderMindMap(parsedData, false);
+            const workspaceQueries = getWorkspaceQueriesForParse();
+            if (window.SQLMindMapWorkspace) {
+                const ws = window.SQLMindMapWorkspace.buildWorkspaceLineage(workspaceQueries, ddlText);
+                currentWorkspaceResult = ws;
+                currentDDLSchemas = ws.ddlSchemas;
+                currentAuditResult = ws.auditResult;
+                updateAuditToolbarBadge(currentAuditResult);
+                renderSavedQueriesList();
+                renderDDLViewsSection(ddlText);
+                renderMindMap(ws.parsedData, false);
+            } else {
+                const sqlEl = document.getElementById('sql-input');
+                const sqlText = sqlEl ? sqlEl.value : '';
+                const ddlSchemas = SQLMindMapParser.parseDDL(ddlText);
+                const parsedData = SQLMindMapParser.parseSQL(sqlText, ddlSchemas);
+                currentWorkspaceResult = null;
+                currentDDLSchemas = ddlSchemas;
+                currentAuditResult = window.SQLMindMapAudit ?
+                    window.SQLMindMapAudit.auditSQL(sqlText, parsedData, ddlSchemas) :
+                    null;
+                updateAuditToolbarBadge(currentAuditResult);
+                renderMindMap(parsedData, false);
+            }
         } catch (err) {
             console.error('Parse failure:', err);
             setStatus(`Error: ${err.message || err.toString()}`, 'error');
@@ -2027,21 +2407,32 @@ document.addEventListener('DOMContentLoaded', () => {
 
         exampleSelect.addEventListener('change', (evt) => {
             const val = evt.target.value;
+            let loadedName = 'Query 1';
             if (val === 'bom') {
                 document.getElementById('ddl-input').value = BOM_EXAMPLE_DDL.trim();
                 document.getElementById('sql-input').value = BOM_EXAMPLE_SQL.trim();
+                loadedName = 'Weather Stations';
             } else if (val === 'ecom') {
                 document.getElementById('ddl-input').value = ECOM_EXAMPLE_DDL.trim();
                 document.getElementById('sql-input').value = ECOM_EXAMPLE_SQL.trim();
+                loadedName = 'E-Commerce Margin';
             } else if (val === 'redundancy') {
                 document.getElementById('ddl-input').value = REDUNDANCY_TEST_DDL.trim();
                 document.getElementById('sql-input').value = REDUNDANCY_TEST_SQL.trim();
+                loadedName = 'Redundancy Audit';
             } else if (flatPresets[val]) {
                 const preset = flatPresets[val];
                 const sharedDDL = (preset.schemaId && window.PRESET_SCHEMAS) ? window.PRESET_SCHEMAS[preset.schemaId] : '';
                 document.getElementById('ddl-input').value = preset.ddlText !== undefined ? preset.ddlText : (sharedDDL || '');
                 document.getElementById('sql-input').value = preset.sqlText;
+                loadedName = preset.name || 'Query 1';
             }
+            savedQueries = [];
+            editingQueryId = null;
+            nextQuerySeq = 1;
+            isQueryEditorOpen = true;
+            const activeNameEl = document.getElementById('active-query-name');
+            if (activeNameEl) activeNameEl.value = loadedName;
             persistentNodePositions = {};
             entityCustomColors = {};
             hiddenNodeKeys.clear();
@@ -2060,6 +2451,7 @@ document.addEventListener('DOMContentLoaded', () => {
 
         md += '    classDef sourceTable fill:#F8FAFC,stroke:#CBD5E1,stroke-width:1px,color:#003366;\n';
         md += '    classDef cteNode fill:#F0FDF4,stroke:#BBF7D0,stroke-width:1px,color:#166534;\n';
+        md += '    classDef viewNode fill:#F0FDFA,stroke:#5EEAD4,stroke-width:1.5px,color:#0F766E;\n';
         md += '    classDef tempTable fill:#FDF4FF,stroke:#F0ABFC,stroke-width:1px,color:#86198F;\n';
         md += '    classDef outputQuery fill:#FFF7ED,stroke:#FED7AA,stroke-width:2px,color:#9A3412;\n\n';
 
@@ -2074,12 +2466,14 @@ document.addEventListener('DOMContentLoaded', () => {
 
             if (t.type === 'cte') {
                 className = 'cteNode';
+            } else if (t.type === 'view') {
+                className = 'viewNode';
             } else if (t.type === 'temp_table') {
                 className = 'tempTable';
             } else if (t.type === 'output') {
                 className = 'outputQuery';
                 shapeL = '[['; shapeR = ']]';
-                label = 'Final Query';
+                label = t.name || 'Final Query';
             } else {
                 shapeL = '['; shapeR = ']';
             }
@@ -2189,13 +2583,18 @@ document.addEventListener('DOMContentLoaded', () => {
         btnSaveConfig.addEventListener('click', () => {
             const ddlEl = document.getElementById('ddl-input');
             const sqlEl = document.getElementById('sql-input');
+            const activeNameEl = document.getElementById('active-query-name');
             const selectEl = document.getElementById('example-select');
 
             const configData = {
-                version: "1.0",
+                version: "2.0",
                 savedAt: new Date().toISOString(),
                 ddlText: ddlEl ? ddlEl.value : '',
                 sqlText: sqlEl ? sqlEl.value : '',
+                activeQueryName: activeNameEl ? activeNameEl.value : 'Query 1',
+                savedQueries: savedQueries || [],
+                editingQueryId: editingQueryId || null,
+                isQueryEditorOpen: isQueryEditorOpen,
                 nodePositions: persistentNodePositions || {},
                 customColors: entityCustomColors || {},
                 hiddenNodes: Array.from(hiddenNodeKeys || []),
@@ -2237,11 +2636,30 @@ document.addEventListener('DOMContentLoaded', () => {
                     const data = JSON.parse(e.target.result);
                     const ddlEl = document.getElementById('ddl-input');
                     const sqlEl = document.getElementById('sql-input');
+                    const activeNameEl = document.getElementById('active-query-name');
                     const selectEl = document.getElementById('example-select');
 
                     if (ddlEl && data.ddlText !== undefined) ddlEl.value = data.ddlText;
                     if (sqlEl && data.sqlText !== undefined) sqlEl.value = data.sqlText;
                     if (selectEl && data.selectedExample !== undefined) selectEl.value = data.selectedExample;
+
+                    if (Array.isArray(data.savedQueries)) {
+                        savedQueries = data.savedQueries.map((q, idx) => ({
+                            id: q.id || `q_${idx + 1}`,
+                            name: q.name || `Query ${idx + 1}`,
+                            sql: q.sql || ''
+                        }));
+                        nextQuerySeq = savedQueries.length + 1;
+                        editingQueryId = data.editingQueryId || null;
+                        isQueryEditorOpen = data.isQueryEditorOpen !== undefined ? Boolean(data.isQueryEditorOpen) : (savedQueries.length === 0);
+                        if (activeNameEl) activeNameEl.value = data.activeQueryName || `Query ${nextQuerySeq}`;
+                    } else {
+                        savedQueries = [];
+                        nextQuerySeq = 1;
+                        editingQueryId = null;
+                        isQueryEditorOpen = true;
+                        if (activeNameEl) activeNameEl.value = 'Query 1';
+                    }
 
                     persistentNodePositions = data.nodePositions || {};
                     entityCustomColors = data.customColors || {};
@@ -2284,8 +2702,16 @@ document.addEventListener('DOMContentLoaded', () => {
     if (btnClear) btnClear.addEventListener('click', () => {
         document.getElementById('ddl-input').value = '';
         document.getElementById('sql-input').value = '';
+        const activeNameEl = document.getElementById('active-query-name');
+        if (activeNameEl) activeNameEl.value = 'Query 1';
         const selectEl = document.getElementById('example-select');
         if (selectEl) selectEl.value = '';
+        savedQueries = [];
+        nextQuerySeq = 1;
+        editingQueryId = null;
+        isQueryEditorOpen = true;
+        ddlViewsExpanded = false;
+        currentWorkspaceResult = null;
         persistentNodePositions = {};
         entityCustomColors = {};
         hiddenNodeKeys.clear();
@@ -2294,6 +2720,8 @@ document.addEventListener('DOMContentLoaded', () => {
         currentAuditResult = null;
         currentDDLSchemas = {};
         updateAuditToolbarBadge(null);
+        renderSavedQueriesList();
+        renderDDLViewsSection('');
         const cyContainer = document.getElementById('cy-canvas');
         if (cyContainer) cyContainer.innerHTML = '';
         const emptyState = document.getElementById('canvas-empty-state');
@@ -2362,7 +2790,9 @@ document.addEventListener('DOMContentLoaded', () => {
     const btnCopyOptQuery = document.getElementById('btn-copy-opt-query');
     const btnApplyOptQuery = document.getElementById('btn-apply-opt-query');
     const chkAutoPruneCte = document.getElementById('chk-auto-prune-cte');
+    const auditQuerySelect = document.getElementById('audit-query-select');
     let currentAuditCategory = 'all';
+    let currentAuditUnitId = 'all';
 
     const AUDIT_CATEGORY_LABELS = {
         all: 'All Findings',
@@ -2389,24 +2819,54 @@ document.addEventListener('DOMContentLoaded', () => {
     }
 
     function renderAuditModal() {
-        const sqlEl = document.getElementById('sql-input');
         const ddlEl = document.getElementById('ddl-input');
-        const sqlText = sqlEl ? sqlEl.value : '';
         const ddlText = ddlEl ? ddlEl.value : '';
+        const workspaceQueries = getWorkspaceQueriesForParse();
 
-        let ddlSchemas = currentDDLSchemas || {};
-        let parsedForAudit = currentParsedData;
-        if (!parsedForAudit || !parsedForAudit.tables || Object.keys(parsedForAudit.tables).length === 0) {
-            ddlSchemas = SQLMindMapParser.parseDDL(ddlText);
-            parsedForAudit = SQLMindMapParser.parseSQL(sqlText, ddlSchemas);
+        let ws = currentWorkspaceResult;
+        if (!ws && window.SQLMindMapWorkspace) {
+            ws = window.SQLMindMapWorkspace.buildWorkspaceLineage(workspaceQueries, ddlText);
+            currentWorkspaceResult = ws;
         }
 
-        const auditRes = window.SQLMindMapAudit ?
-            window.SQLMindMapAudit.auditSQL(sqlText, parsedForAudit, ddlSchemas) :
-            { findings: [], byCategory: { cte: [], scans: [], diamond: [], sarg: [], semantics: [] }, unusedCteCols: new Set(), deadCtes: new Set(), blocks: {} };
+        const units = (ws && Array.isArray(ws.units)) ? ws.units : [];
+        if (auditQuerySelect) {
+            if (units.length > 1) {
+                auditQuerySelect.style.display = 'inline-block';
+                const validIds = ['all', ...units.map(u => u.id)];
+                if (!validIds.includes(currentAuditUnitId)) {
+                    currentAuditUnitId = 'all';
+                }
+                let optsHtml = `<option value="all">All Queries (${units.length})</option>`;
+                units.forEach(u => {
+                    const cnt = u.audit ? u.audit.findings.length : 0;
+                    const tag = u.kind === 'view' ? '[VIEW] ' : '';
+                    optsHtml += `<option value="${escapeHTML(u.id)}">${escapeHTML(tag + u.name)} (${cnt})</option>`;
+                });
+                auditQuerySelect.innerHTML = optsHtml;
+                auditQuerySelect.value = currentAuditUnitId;
+            } else {
+                auditQuerySelect.style.display = 'none';
+                currentAuditUnitId = units.length === 1 ? units[0].id : 'all';
+            }
+        }
 
-        currentAuditResult = auditRes;
-        updateAuditToolbarBadge(auditRes);
+        const selectedUnit = (currentAuditUnitId !== 'all') ? units.find(u => u.id === currentAuditUnitId) : null;
+        const emptyAudit = {
+            findings: [],
+            byCategory: { cte: [], scans: [], diamond: [], sarg: [], semantics: [] },
+            unusedCteCols: new Set(),
+            deadCtes: new Set(),
+            blocks: {}
+        };
+        const auditRes = selectedUnit ?
+            (selectedUnit.audit || emptyAudit) :
+            ((ws && ws.auditResult) ? ws.auditResult : (currentAuditResult || emptyAudit));
+
+        if (!selectedUnit && ws && ws.auditResult) {
+            currentAuditResult = ws.auditResult;
+            updateAuditToolbarBadge(ws.auditResult);
+        }
 
         // Update category badges
         const counts = {
@@ -2440,9 +2900,10 @@ document.addEventListener('DOMContentLoaded', () => {
         const activeFindings = currentAuditCategory === 'all' ?
             auditRes.findings :
             (auditRes.byCategory[currentAuditCategory] || []);
+        const hasAnySql = units.length > 0 || workspaceQueries.length > 0;
 
         if (findingsContainer) {
-            if (!sqlText.trim()) {
+            if (!hasAnySql) {
                 findingsContainer.innerHTML = `<div class="audit-empty-banner" style="background: #F4F6F9; border-color: #CBD5E1; color: #546070;">Enter a SQL query in the editor to run diagnostics.</div>`;
             } else if (activeFindings.length === 0) {
                 findingsContainer.innerHTML = `<div class="audit-empty-banner">No issues detected in ${escapeHTML(AUDIT_CATEGORY_LABELS[currentAuditCategory] || currentAuditCategory)}.</div>`;
@@ -2453,20 +2914,21 @@ document.addEventListener('DOMContentLoaded', () => {
                             <tr>
                                 <th style="width: 84px;">Severity</th>
                                 <th style="width: 210px;">Rule</th>
-                                <th style="width: 140px;">Location</th>
+                                <th style="width: 160px;">Location</th>
                                 <th>Finding &amp; Recommendation</th>
                             </tr>
                         </thead>
                         <tbody>
                 `;
                 activeFindings.forEach(f => {
-                    const locLabel = f.block === 'main_query_output' ? 'Final Query' : (f.block || 'Query');
+                    const blockLabel = f.block === 'main_query_output' ? 'Final Query' : (f.block || 'Query');
+                    const unitPrefix = (!selectedUnit && units.length > 1 && f.queryName) ? `${f.queryName} / ` : '';
                     tblHtml += `
                         <tr class="audit-finding-row" data-line="${f.line || 1}" title="Jump to line ${f.line || 1} in SQL output">
                             <td><span class="sev-pill sev-${escapeHTML(f.severity)}">${escapeHTML(f.severity)}</span></td>
                             <td style="font-weight: 700; color: #001F43;">${escapeHTML(f.rule)}</td>
                             <td style="font-family: var(--font-mono); font-size: 12px; color: #3D4A5C;">
-                                ${escapeHTML(locLabel)}<br><span style="color: #546070;">Line ${f.line || 1}</span>
+                                ${escapeHTML(unitPrefix + blockLabel)}<br><span style="color: #546070;">Line ${f.line || 1}</span>
                             </td>
                             <td>
                                 <div>${escapeHTML(f.message)}</div>
@@ -2480,9 +2942,11 @@ document.addEventListener('DOMContentLoaded', () => {
 
                 findingsContainer.querySelectorAll('.audit-finding-row').forEach(row => {
                     row.addEventListener('click', () => {
-                        const ln = parseInt(row.getAttribute('data-line'), 10);
-                        const outputArea = document.getElementById('opt-query-output');
-                        focusTextareaLine(outputArea, ln);
+                        if (units.length <= 1 || selectedUnit) {
+                            const ln = parseInt(row.getAttribute('data-line'), 10);
+                            const outputArea = document.getElementById('opt-query-output');
+                            focusTextareaLine(outputArea, ln);
+                        }
                     });
                 });
             }
@@ -2490,17 +2954,38 @@ document.addEventListener('DOMContentLoaded', () => {
 
         // Generate refactored / annotated SQL
         const autoPrune = chkAutoPruneCte ? chkAutoPruneCte.checked : true;
-        const generated = window.SQLMindMapAudit ?
-            window.SQLMindMapAudit.generateAuditedSQL(sqlText, auditRes, currentAuditCategory, autoPrune) :
-            { query: sqlText, count: 0 };
+        let outputSql = '';
+        if (selectedUnit && window.SQLMindMapAudit) {
+            const genOne = window.SQLMindMapAudit.generateAuditedSQL(selectedUnit.auditSql, selectedUnit.audit, currentAuditCategory, autoPrune);
+            outputSql = selectedUnit.header ? `${selectedUnit.header.header}\n${genOne.query}` : genOne.query;
+        } else if (units.length === 1 && window.SQLMindMapAudit) {
+            const onlyUnit = units[0];
+            const genSingle = window.SQLMindMapAudit.generateAuditedSQL(onlyUnit.auditSql, onlyUnit.audit, currentAuditCategory, autoPrune);
+            outputSql = onlyUnit.header ? `${onlyUnit.header.header}\n${genSingle.query}` : genSingle.query;
+        } else if (units.length > 1 && window.SQLMindMapAudit) {
+            outputSql = units.map(u => {
+                const genU = window.SQLMindMapAudit.generateAuditedSQL(u.auditSql, u.audit, currentAuditCategory, autoPrune);
+                const bodySql = u.header ? `${u.header.header}\n${genU.query}` : genU.query;
+                return `-- ==== ${u.name} ====\n${bodySql}`;
+            }).join('\n\n');
+        }
+
+        if (btnApplyOptQuery) {
+            const canApply = (units.length === 1 && units[0].kind !== 'view') || (selectedUnit && selectedUnit.kind !== 'view');
+            btnApplyOptQuery.disabled = !canApply;
+            btnApplyOptQuery.title = canApply ?
+                'Apply refactored SQL to editor' :
+                (selectedUnit && selectedUnit.kind === 'view' ? 'DDL views are edited in the DDL Schema tab' : 'Select a specific query from the dropdown to apply changes');
+        }
 
         const headerText = document.getElementById('opt-query-header-text');
         const outputArea = document.getElementById('opt-query-output');
         if (headerText) {
-            headerText.textContent = `Refactored & Annotated SQL — ${AUDIT_CATEGORY_LABELS[currentAuditCategory] || 'Audit'} (${activeFindings.length})`;
+            const scopeLabel = selectedUnit ? selectedUnit.name : (units.length === 1 ? units[0].name : 'All Queries');
+            headerText.textContent = `Refactored & Annotated SQL — ${scopeLabel} — ${AUDIT_CATEGORY_LABELS[currentAuditCategory] || 'Audit'} (${activeFindings.length})`;
         }
         if (outputArea) {
-            outputArea.value = generated.query;
+            outputArea.value = outputSql;
         }
     }
 
@@ -2531,6 +3016,13 @@ document.addEventListener('DOMContentLoaded', () => {
         });
     });
 
+    if (auditQuerySelect) {
+        auditQuerySelect.addEventListener('change', () => {
+            currentAuditUnitId = auditQuerySelect.value || 'all';
+            renderAuditModal();
+        });
+    }
+
     if (chkAutoPruneCte) {
         chkAutoPruneCte.addEventListener('change', () => {
             renderAuditModal();
@@ -2554,11 +3046,24 @@ document.addEventListener('DOMContentLoaded', () => {
         btnApplyOptQuery.addEventListener('click', () => {
             const outputArea = document.getElementById('opt-query-output');
             const sqlEl = document.getElementById('sql-input');
-            if (outputArea && sqlEl) {
+            if (!outputArea) return;
+
+            const units = (currentWorkspaceResult && currentWorkspaceResult.units) ? currentWorkspaceResult.units : [];
+            const targetId = (currentAuditUnitId !== 'all') ? currentAuditUnitId : (units.length === 1 ? units[0].id : null);
+
+            if (targetId && targetId !== 'active_draft') {
+                const savedTarget = savedQueries.find(q => q.id === targetId);
+                if (savedTarget) {
+                    savedTarget.sql = outputArea.value;
+                }
+                if (editingQueryId === targetId && sqlEl) {
+                    sqlEl.value = outputArea.value;
+                }
+            } else if (sqlEl) {
                 sqlEl.value = outputArea.value;
-                closeOptimizeModal();
-                runEngineSafe();
             }
+            closeOptimizeModal();
+            runEngineSafe();
         });
     }
 
@@ -2577,18 +3082,20 @@ document.addEventListener('DOMContentLoaded', () => {
 
     if (btnOpenTableSources) {
         btnOpenTableSources.addEventListener('click', () => {
-            const sqlEl = document.getElementById('sql-input');
-            const ddlEl = document.getElementById('ddl-input');
-            const sqlText = sqlEl ? sqlEl.value : '';
-            const ddlText = ddlEl ? ddlEl.value : '';
-
+            const combinedSql = getCombinedWorkspaceSQL();
             let dataForReport = currentParsedData;
             if (!dataForReport || !dataForReport.tables || Object.keys(dataForReport.tables).length === 0) {
-                const ddlSchemas = SQLMindMapParser.parseDDL(ddlText);
-                dataForReport = SQLMindMapParser.parseSQL(sqlText, ddlSchemas);
+                const ddlEl = document.getElementById('ddl-input');
+                const ddlText = ddlEl ? ddlEl.value : '';
+                if (window.SQLMindMapWorkspace) {
+                    dataForReport = window.SQLMindMapWorkspace.buildWorkspaceLineage(getWorkspaceQueriesForParse(), ddlText).parsedData;
+                } else {
+                    const ddlSchemas = SQLMindMapParser.parseDDL(ddlText);
+                    dataForReport = SQLMindMapParser.parseSQL(combinedSql, ddlSchemas);
+                }
             }
 
-            cachedTableSourcesReport = generateTableSourcesReport(dataForReport, sqlText);
+            cachedTableSourcesReport = generateTableSourcesReport(dataForReport, combinedSql);
             const reportHTML = renderTableSourcesReportHTML(cachedTableSourcesReport);
 
             const headerEl = document.getElementById('table-sources-header-text');
@@ -3088,8 +3595,10 @@ document.addEventListener('DOMContentLoaded', () => {
     // Initial render
     const ddlInput = document.getElementById('ddl-input');
     const sqlInput = document.getElementById('sql-input');
+    const activeNameInput = document.getElementById('active-query-name');
     if (ddlInput) ddlInput.value = BOM_EXAMPLE_DDL.trim();
     if (sqlInput) sqlInput.value = BOM_EXAMPLE_SQL.trim();
+    if (activeNameInput) activeNameInput.value = 'Weather Stations';
     persistentNodePositions = {};
     runEngineSafe();
 });

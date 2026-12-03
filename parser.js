@@ -2357,11 +2357,17 @@ const SQLMindMapParser = {
 
         if (!sqlText || !sqlText.trim()) return result;
 
+        let effectiveDDL = ddlSchemas || {};
+        if (/\b(?:CREATE\s+(?:EXTERNAL\s+|GLOBAL\s+|LOCAL\s+|TEMP(?:ORARY)?\s+)?TABLE|ALTER\s+TABLE)\b/i.test(sqlText)) {
+            const inlineDDL = this.parseDDL(sqlText);
+            effectiveDDL = Object.assign({}, inlineDDL, effectiveDDL);
+        }
+
         const tokens = this.tokenizeSQL(sqlText);
         const statements = this.splitStatements(tokens);
 
         for (const stmtTokens of statements) {
-            this.parseStatement(stmtTokens, result, ddlSchemas);
+            this.parseStatement(stmtTokens, result, effectiveDDL);
         }
 
         // Topological Star Expansion Pass (preserving explicit CTE column aliases when present)

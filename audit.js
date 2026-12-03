@@ -240,7 +240,7 @@
                 colName = cleanIdent(nonWs[0]);
             } else if (nonWs.length >= 2 && (nonWs[nonWs.length - 1].type === 'IDENTIFIER' || nonWs[nonWs.length - 1].type === 'STRING')) {
                 const prev = nonWs[nonWs.length - 2];
-                if (prev.value === ')' || prev.type === 'NUMBER' || prev.type === 'IDENTIFIER' || prev.value === 'END' || prev.type === 'KEYWORD') {
+                if (prev.value === ')' || prev.type === 'NUMBER' || prev.type === 'STRING' || prev.type === 'IDENTIFIER' || prev.value === 'END' || prev.type === 'KEYWORD') {
                     const cand = cleanIdent(nonWs[nonWs.length - 1]);
                     if (!['asc', 'desc', 'nulls', 'first', 'last', 'end'].includes(cand)) {
                         colName = cand;
@@ -276,8 +276,30 @@
         const tokens = SQLMindMapParser.tokenizeSQL(sqlText);
 
         let i = 0;
-        while (i < tokens.length && (tokens[i].type === 'WHITESPACE' || tokens[i].type === 'COMMENT' || (tokens[i].type === 'PUNCTUATION' && tokens[i].value === ';'))) {
-            i++;
+        // Skip leading whitespace, comments, semicolons, and preamble DDL/SET/DECLARE/USE statements before WITH/SELECT
+        while (i < tokens.length) {
+            while (i < tokens.length && (tokens[i].type === 'WHITESPACE' || tokens[i].type === 'COMMENT' || (tokens[i].type === 'PUNCTUATION' && tokens[i].value === ';') || (tokens[i].type === 'KEYWORD' && tokens[i].value === 'GO'))) {
+                i++;
+            }
+            if (i >= tokens.length) break;
+            if (tokens[i].type === 'KEYWORD' && ['CREATE', 'ALTER', 'DROP', 'TRUNCATE', 'DECLARE', 'SET'].includes(tokens[i].value)) {
+                let d = 0;
+                while (i < tokens.length) {
+                    if (tokens[i].type === 'PUNCTUATION' && tokens[i].value === '(') d++;
+                    else if (tokens[i].type === 'PUNCTUATION' && tokens[i].value === ')' && d > 0) d--;
+                    else if (d === 0 && tokens[i].type === 'PUNCTUATION' && tokens[i].value === ';') {
+                        i++;
+                        break;
+                    }
+                    i++;
+                }
+                continue;
+            }
+            if (tokens[i].type === 'IDENTIFIER' && tokens[i].value.toUpperCase() === 'USE') {
+                while (i < tokens.length && !(tokens[i].type === 'PUNCTUATION' && tokens[i].value === ';')) i++;
+                continue;
+            }
+            break;
         }
 
         let mainStartIdx = i;
@@ -530,6 +552,419 @@
         return blockKey === 'main_query_output' ? 'Final Query' : `CTE '${blockKey}'`;
     }
 
+    function levenshteinDistance(a, b) {
+        if (a === b) return 0;
+        if (!a.length) return b.length;
+        if (!b.length) return a.length;
+        const prev = new Array(b.length + 1);
+        const curr = new Array(b.length + 1);
+        for (let j = 0; j <= b.length; j++) prev[j] = j;
+        for (let i = 1; i <= a.length; i++) {
+            curr[0] = i;
+            for (let j = 1; j <= b.length; j++) {
+                const cost = a[i - 1] === b[j - 1] ? 0 : 1;
+                curr[j] = Math.min(prev[j] + 1, curr[j - 1] + 1, prev[j - 1] + cost);
+            }
+            for (let j = 0; j <= b.length; j++) prev[j] = curr[j];
+        }
+        return prev[b.length];
+    }
+
+    function buildMissingColSuggestion(missingCol, entityLabel, validColsSet) {
+        if (!validColsSet || validColsSet.size === 0) {
+            return `Verify column '${missingCol}' against ${entityLabel}.`;
+        }
+        const candidates = Array.from(validColsSet);
+        let bestCol = null;
+        let bestDist = Infinity;
+        for (let i = 0; i < candidates.length; i++) {
+            const c = candidates[i];
+            const dist = levenshteinDistance(missingCol, c);
+            if (dist < bestDist) {
+                bestDist = dist;
+                bestCol = c;
+            }
+        }
+        const threshold = Math.max(2, Math.floor(missingCol.length * 0.38));
+        if (bestCol && bestDist <= threshold) {
+            return `Did you mean '${bestCol}'? Column '${missingCol}' is not defined on ${entityLabel}.`;
+        }
+        const substrHit = candidates.find(c => c.length >= 3 && (c.includes(missingCol) || missingCol.includes(c)));
+        if (substrHit) {
+            return `Did you mean '${substrHit}'? Column '${missingCol}' is not defined on ${entityLabel}.`;
+        }
+        const sample = candidates.slice(0, 6).join(', ');
+        const suffix = candidates.length > 6 ? `, ... (+${candidates.length - 6} more)` : '';
+        return `Available columns on ${entityLabel}: ${sample}${suffix}.`;
+    }
+
+    // Split a block's token stream into top-level SELECT arms (separated by UNION [ALL] / INTERSECT / EXCEPT)
+    function splitBlockSelectArms(blockTokens) {
+        const arms = [];
+        let curr = [];
+        let depth = 0;
+        for (let i = 0; i < blockTokens.length; i++) {
+            const t = blockTokens[i];
+            if (t.type === 'PUNCTUATION' && t.value === '(') depth++;
+            else if (t.type === 'PUNCTUATION' && t.value === ')' && depth > 0) depth--;
+
+            if (depth === 0 && t.type === 'KEYWORD' && ['UNION', 'INTERSECT', 'EXCEPT'].includes(t.value)) {
+                if (curr.length > 0) {
+                    arms.push(curr);
+                    curr = [];
+                }
+                if (t.value === 'UNION') {
+                    let k = i + 1;
+                    while (k < blockTokens.length && (blockTokens[k].type === 'WHITESPACE' || blockTokens[k].type === 'COMMENT')) k++;
+                    if (k < blockTokens.length && blockTokens[k].type === 'KEYWORD' && blockTokens[k].value === 'ALL') {
+                        i = k;
+                    }
+                }
+                continue;
+            }
+            if (depth === 0 && t.type === 'PUNCTUATION' && t.value === ';') {
+                if (curr.length > 0) {
+                    arms.push(curr);
+                    curr = [];
+                }
+                continue;
+            }
+            curr.push(t);
+        }
+        if (curr.length > 0) arms.push(curr);
+        return arms.filter(arm => {
+            let d = 0;
+            for (let k = 0; k < arm.length; k++) {
+                if (arm[k].type === 'PUNCTUATION' && arm[k].value === '(') d++;
+                else if (arm[k].type === 'PUNCTUATION' && arm[k].value === ')' && d > 0) d--;
+                if (d === 0 && arm[k].type === 'KEYWORD' && arm[k].value === 'SELECT') return true;
+                if (d === 0 && arm[k].type === 'KEYWORD' && ['UPDATE', 'DELETE', 'MERGE'].includes(arm[k].value)) return false;
+            }
+            return false;
+        });
+    }
+
+    // Strip leading `alias =` or trailing `AS alias` / implicit alias from a SELECT item's non-whitespace tokens
+    function stripSelectItemAliasTokens(nonWs) {
+        if (!nonWs || nonWs.length === 0) return [];
+        if (nonWs.length >= 3 && nonWs[1].type === 'OPERATOR' && nonWs[1].value === '=') {
+            return nonWs.slice(2);
+        }
+        if (nonWs.length >= 3 && nonWs[nonWs.length - 2].type === 'KEYWORD' && nonWs[nonWs.length - 2].value === 'AS') {
+            return nonWs.slice(0, nonWs.length - 2);
+        }
+        if (nonWs.length === 1) return nonWs;
+        if (nonWs.length >= 3 && nonWs[nonWs.length - 2].value === '.') return nonWs;
+
+        const lastTok = nonWs[nonWs.length - 1];
+        const prevTok = nonWs[nonWs.length - 2];
+        if (lastTok.type === 'IDENTIFIER' || lastTok.type === 'STRING') {
+            const lastUp = (lastTok.value || '').toUpperCase();
+            if (!['ASC', 'DESC', 'NULLS', 'FIRST', 'LAST', 'END'].includes(lastUp)) {
+                if (prevTok.value === ')' || prevTok.value === 'END' || prevTok.value === 'NULL' ||
+                    prevTok.type === 'IDENTIFIER' || prevTok.type === 'NUMBER' || prevTok.type === 'STRING') {
+                    return nonWs.slice(0, nonWs.length - 1);
+                }
+            }
+        }
+        return nonWs;
+    }
+
+    // Extract exact top-level FROM / JOIN / APPLY table & alias scope and ON predicate slices for one SELECT arm
+    function extractArmSourceScope(armTokens, authoritativeCols, lineHelper) {
+        const directAliasMap = {};
+        const derivedColsMap = {};
+        const opaqueAliases = new Set();
+        const armEntities = [];
+        const onSegments = [];
+        const derivedSubqueries = [];
+        let hasOpenSource = false;
+
+        const CLAUSE_STOP = new Set([
+            'WHERE', 'GROUP', 'HAVING', 'ORDER', 'LIMIT', 'OFFSET', 'FETCH',
+            'UNION', 'INTERSECT', 'EXCEPT', 'OPTION', 'INTO', 'FOR', 'WINDOW', 'QUALIFY', 'PREWHERE'
+        ]);
+        const JOIN_MODIFIERS = new Set([
+            'INNER', 'LEFT', 'RIGHT', 'FULL', 'OUTER', 'CROSS', 'NATURAL', 'GLOBAL', 'ANY', 'ALL', 'ASOF', 'SEMI', 'ANTI'
+        ]);
+        const NON_ALIAS_KW = new Set([
+            ...CLAUSE_STOP, ...JOIN_MODIFIERS, 'JOIN', 'APPLY', 'ON', 'USING', 'PIVOT', 'UNPIVOT',
+            'SELECT', 'FROM', 'SET', 'WHEN', 'MATCHED', 'TABLESAMPLE', 'FINAL', 'SAMPLE', 'WITH'
+        ]);
+
+        const skipWs = (idx) => {
+            while (idx < armTokens.length && (armTokens[idx].type === 'WHITESPACE' || armTokens[idx].type === 'COMMENT')) idx++;
+            return idx;
+        };
+
+        const skipBalancedParens = (openIdx) => {
+            let d = 1;
+            let k = openIdx + 1;
+            while (k < armTokens.length && d > 0) {
+                if (armTokens[k].type === 'PUNCTUATION' && armTokens[k].value === '(') d++;
+                else if (armTokens[k].type === 'PUNCTUATION' && armTokens[k].value === ')') d--;
+                k++;
+            }
+            return k;
+        };
+
+        const readOptionalTableHints = (idx) => {
+            let k = skipWs(idx);
+            if (k < armTokens.length && armTokens[k].type === 'KEYWORD' && armTokens[k].value === 'FINAL') {
+                k = skipWs(k + 1);
+            }
+            if (k < armTokens.length && armTokens[k].type === 'KEYWORD' && armTokens[k].value === 'WITH') {
+                const nextP = skipWs(k + 1);
+                if (nextP < armTokens.length && armTokens[nextP].type === 'PUNCTUATION' && armTokens[nextP].value === '(') {
+                    return skipBalancedParens(nextP);
+                }
+            }
+            return k;
+        };
+
+        const readSourceAliasAndPivot = (idx) => {
+            let k = readOptionalTableHints(idx);
+            k = skipWs(k);
+            let hadAs = false;
+            if (k < armTokens.length && armTokens[k].type === 'KEYWORD' && armTokens[k].value === 'AS') {
+                hadAs = true;
+                k = skipWs(k + 1);
+            }
+            let alias = null;
+            const explicitCols = [];
+            if (k < armTokens.length && (armTokens[k].type === 'IDENTIFIER' || (hadAs && armTokens[k].type === 'KEYWORD'))) {
+                const candUp = (armTokens[k].value || '').toUpperCase();
+                if (hadAs || !NON_ALIAS_KW.has(candUp)) {
+                    alias = cleanIdent(armTokens[k]);
+                    k = skipWs(k + 1);
+                    if (k < armTokens.length && armTokens[k].type === 'PUNCTUATION' && armTokens[k].value === '(') {
+                        let cIdx = k + 1;
+                        while (cIdx < armTokens.length) {
+                            if (armTokens[cIdx].type === 'IDENTIFIER' || armTokens[cIdx].type === 'KEYWORD') {
+                                explicitCols.push(cleanIdent(armTokens[cIdx]));
+                            }
+                            if (armTokens[cIdx].type === 'PUNCTUATION' && armTokens[cIdx].value === ')') {
+                                cIdx++;
+                                break;
+                            }
+                            cIdx++;
+                        }
+                        k = cIdx;
+                    }
+                    k = readOptionalTableHints(k);
+                }
+            }
+            k = skipWs(k);
+            let hasPivot = false;
+            if (k < armTokens.length && armTokens[k].type === 'KEYWORD' && (armTokens[k].value === 'PIVOT' || armTokens[k].value === 'UNPIVOT')) {
+                hasPivot = true;
+                k = skipWs(k + 1);
+                if (k < armTokens.length && armTokens[k].type === 'PUNCTUATION' && armTokens[k].value === '(') {
+                    k = skipBalancedParens(k);
+                }
+                const afterPvt = readSourceAliasAndPivot(k);
+                return { alias: afterPvt.alias || alias, prevAlias: alias, explicitCols, hasPivot: true, endIdx: afterPvt.endIdx };
+            }
+            return { alias, prevAlias: null, explicitCols, hasPivot, endIdx: k };
+        };
+
+        const readSingleTableSource = (startIdx, isApply) => {
+            let k = skipWs(startIdx);
+            if (k >= armTokens.length) return k;
+
+            // Derived subquery or parenthesized join group: ( ... ) [AS] alias
+            if (armTokens[k].type === 'PUNCTUATION' && armTokens[k].value === '(') {
+                const closeAfter = skipBalancedParens(k);
+                const innerToks = armTokens.slice(k + 1, closeAfter - 1);
+                const aliasRes = readSourceAliasAndPivot(closeAfter);
+                const effAlias = aliasRes.alias;
+
+                const firstNonWs = innerToks.find(t => t.type !== 'WHITESPACE' && t.type !== 'COMMENT');
+                const isSubSelect = !!(firstNonWs && firstNonWs.type === 'KEYWORD' && (firstNonWs.value === 'SELECT' || firstNonWs.value === 'WITH'));
+
+                if (isSubSelect) {
+                    derivedSubqueries.push(innerToks);
+                    if (isApply || aliasRes.hasPivot) {
+                        if (effAlias) opaqueAliases.add(effAlias);
+                        if (aliasRes.prevAlias) opaqueAliases.add(aliasRes.prevAlias);
+                        hasOpenSource = true;
+                    } else if (aliasRes.explicitCols.length > 0 && effAlias) {
+                        derivedColsMap[effAlias] = new Set(aliasRes.explicitCols);
+                    } else {
+                        const subArms = splitBlockSelectArms(innerToks);
+                        if (subArms.length > 0 && effAlias) {
+                            const analyzedSub = analyzeBlockTokens(subArms[0], 0, lineHelper);
+                            const hasStarOrAnon = analyzedSub.selectItems.length === 0 ||
+                                analyzedSub.selectItems.some(si => si.isStar || /^expr_\d+$/.test(si.colName));
+                            if (!hasStarOrAnon) {
+                                derivedColsMap[effAlias] = new Set(analyzedSub.selectItems.map(si => si.colName));
+                            } else {
+                                opaqueAliases.add(effAlias);
+                                hasOpenSource = true;
+                            }
+                        } else {
+                            if (effAlias) opaqueAliases.add(effAlias);
+                            hasOpenSource = true;
+                        }
+                    }
+                } else {
+                    hasOpenSource = true;
+                    if (effAlias) opaqueAliases.add(effAlias);
+                }
+                return aliasRes.endIdx;
+            }
+
+            // Dotted table/CTE/TVF name
+            const parts = [];
+            while (k < armTokens.length) {
+                const tk = armTokens[k];
+                if (tk.type === 'WHITESPACE' || tk.type === 'COMMENT') { k++; continue; }
+                if (tk.type === 'IDENTIFIER' || (tk.type === 'KEYWORD' && !NON_ALIAS_KW.has(tk.value))) {
+                    parts.push(cleanIdent(tk));
+                    k++;
+                    const dotCheck = skipWs(k);
+                    if (dotCheck < armTokens.length && armTokens[dotCheck].value === '.') {
+                        k = dotCheck + 1;
+                    } else {
+                        break;
+                    }
+                } else {
+                    break;
+                }
+            }
+            if (parts.length === 0) return k + 1;
+
+            const tableName = parts[parts.length - 1];
+            let afterName = skipWs(k);
+
+            // Check TVF or XML .nodes() call: name(...)
+            if (afterName < armTokens.length && armTokens[afterName].type === 'PUNCTUATION' && armTokens[afterName].value === '(') {
+                afterName = skipBalancedParens(afterName);
+                const tvfAlias = readSourceAliasAndPivot(afterName);
+                opaqueAliases.add(tvfAlias.alias || tableName);
+                if (tvfAlias.prevAlias) opaqueAliases.add(tvfAlias.prevAlias);
+                hasOpenSource = true;
+                return tvfAlias.endIdx;
+            }
+
+            const aliasRes = readSourceAliasAndPivot(afterName);
+            const effAlias = aliasRes.alias || tableName;
+
+            if (isApply || aliasRes.hasPivot) {
+                opaqueAliases.add(effAlias);
+                if (aliasRes.prevAlias) opaqueAliases.add(aliasRes.prevAlias);
+                hasOpenSource = true;
+            } else if (aliasRes.explicitCols.length > 0) {
+                derivedColsMap[effAlias] = new Set(aliasRes.explicitCols);
+            } else {
+                directAliasMap[effAlias] = tableName;
+                if (!aliasRes.alias) {
+                    directAliasMap[tableName] = tableName;
+                }
+                if (!armEntities.includes(tableName)) {
+                    armEntities.push(tableName);
+                }
+                if (!authoritativeCols[tableName]) {
+                    hasOpenSource = true;
+                }
+            }
+            return aliasRes.endIdx;
+        };
+
+        let depth = 0;
+        let inFromClause = false;
+        let i = 0;
+        while (i < armTokens.length) {
+            const t = armTokens[i];
+            if (t.type === 'PUNCTUATION' && t.value === '(') { depth++; i++; continue; }
+            if (t.type === 'PUNCTUATION' && t.value === ')' && depth > 0) { depth--; i++; continue; }
+
+            if (depth === 0 && inFromClause && t.type === 'PUNCTUATION' && t.value === ',') {
+                let k = i + 1;
+                while (k < armTokens.length) {
+                    k = readSingleTableSource(k, false);
+                    k = skipWs(k);
+                    if (k < armTokens.length && armTokens[k].type === 'PUNCTUATION' && armTokens[k].value === ',') {
+                        k++;
+                        continue;
+                    }
+                    break;
+                }
+                i = k;
+                continue;
+            }
+
+            if (depth === 0 && t.type === 'KEYWORD') {
+                if (CLAUSE_STOP.has(t.value)) break;
+
+                if (t.value === 'FROM') {
+                    inFromClause = true;
+                    let k = i + 1;
+                    while (k < armTokens.length) {
+                        k = readSingleTableSource(k, false);
+                        k = skipWs(k);
+                        if (k < armTokens.length && armTokens[k].type === 'PUNCTUATION' && armTokens[k].value === ',') {
+                            k++;
+                            continue;
+                        }
+                        break;
+                    }
+                    i = k;
+                    continue;
+                }
+
+                if (t.value === 'JOIN' || t.value === 'APPLY') {
+                    const isApply = t.value === 'APPLY';
+                    let k = readSingleTableSource(i + 1, isApply);
+                    k = skipWs(k);
+                    if (k < armTokens.length && armTokens[k].type === 'KEYWORD' && armTokens[k].value === 'ON') {
+                        k++;
+                        const onToks = [];
+                        let onD = 0;
+                        while (k < armTokens.length) {
+                            const ot = armTokens[k];
+                            if (ot.type === 'PUNCTUATION' && ot.value === '(') onD++;
+                            else if (ot.type === 'PUNCTUATION' && ot.value === ')') {
+                                if (onD === 0) break;
+                                onD--;
+                            }
+                            if (onD === 0 && ot.type === 'PUNCTUATION' && ot.value === ',') {
+                                break;
+                            }
+                            if (onD === 0 && ot.type === 'KEYWORD' &&
+                                (CLAUSE_STOP.has(ot.value) || JOIN_MODIFIERS.has(ot.value) || ot.value === 'JOIN' || ot.value === 'APPLY')) {
+                                break;
+                            }
+                            onToks.push(ot);
+                            k++;
+                        }
+                        if (onToks.length > 0) onSegments.push(onToks);
+                    }
+                    i = k;
+                    continue;
+                }
+            }
+            i++;
+        }
+
+        const allAliases = new Set([
+            ...Object.keys(directAliasMap),
+            ...Object.keys(derivedColsMap),
+            ...Array.from(opaqueAliases)
+        ]);
+
+        return {
+            directAliasMap,
+            derivedColsMap,
+            opaqueAliases,
+            allAliases,
+            armEntities,
+            onSegments,
+            derivedSubqueries,
+            hasOpenSource
+        };
+    }
+
     // Find line number of `FROM/JOIN <table>` inside a specific block
     function findTableLineInBlock(block, tableName, joinOnly) {
         if (!block || !block.tokens) return block ? block.startLine : 1;
@@ -568,6 +1003,21 @@
         if (!sqlText || !sqlText.trim() || !parsedData || !parsedData.tables) {
             return emptyResult;
         }
+
+        if (/\b(?:CREATE\s+(?:EXTERNAL\s+|GLOBAL\s+|LOCAL\s+|TEMP(?:ORARY)?\s+)?TABLE|ALTER\s+TABLE)\b/i.test(sqlText)) {
+            const inlineDDL = SQLMindMapParser.parseDDL(sqlText);
+            ddlSchemas = Object.assign({}, inlineDDL, ddlSchemas || {});
+        }
+
+        // Clear any prior missing-column flags on parsedData entities before re-evaluating
+        Object.values(parsedData.tables).forEach(ent => {
+            if (ent && ent.columns) {
+                ent.columns.forEach(c => {
+                    c.isMissing = false;
+                    c.missingFrom = null;
+                });
+            }
+        });
 
         const located = locateQueryBlocks(sqlText);
         const { blocks, cteOrder, lineHelper } = located;
@@ -1370,6 +1820,373 @@
                     });
                 }
             });
+        });
+
+        // ---------------------------------------------------------------------
+        // 5G. NON-EXISTENT COLUMN VALIDATION (Base Tables with DDL, CTEs & Derived Subqueries)
+        // ---------------------------------------------------------------------
+        const authoritativeCols = {};
+        const invalidPropagatedCols = {};
+
+        // 1. Populate authoritative column sets for base tables with DDL
+        Object.entries(parsedData.tables).forEach(([k, ent]) => {
+            if (!ent || ent.type === 'cte' || ent.type === 'output') return;
+            if (ent.sql) return; // Populated by SELECT ... INTO / INSERT ... SELECT below
+            let ddlEntry = (ddlSchemas && ddlSchemas[k]) || (ent.hasDDL ? ent : null);
+            if (!ddlEntry && ddlSchemas) {
+                const matchKey = Object.keys(ddlSchemas).find(dk => ddlSchemas[dk] && ddlSchemas[dk].name === k);
+                if (matchKey) ddlEntry = ddlSchemas[matchKey];
+            }
+            if (ddlEntry && ddlEntry.columns && ddlEntry.columns.length > 0) {
+                authoritativeCols[k] = new Set(ddlEntry.columns.map(c => c.name.toLowerCase()));
+            } else {
+                authoritativeCols[k] = null;
+            }
+        });
+
+        // 2. Populate authoritative column sets for CTEs in forward topological order
+        cteOrder.forEach(cteName => {
+            const ent = parsedData.tables[cteName];
+            const blk = blocks[cteName];
+            if (!ent || !blk) {
+                authoritativeCols[cteName] = null;
+                return;
+            }
+            if (ent.explicitColNames && ent.explicitColNames.length > 0) {
+                authoritativeCols[cteName] = new Set(ent.explicitColNames.map(n => n.toLowerCase()));
+                return;
+            }
+            const deps = getBlockDeps(cteName);
+            const hasStar = blk.selectItems.some(si => si.isStar) || (ent.columns || []).some(c => c.name === '*');
+            if (!hasStar) {
+                const colSet = new Set();
+                blk.selectItems.forEach(si => {
+                    if (si.colName && !/^expr_\d+$/.test(si.colName)) colSet.add(si.colName.toLowerCase());
+                });
+                (ent.columns || []).forEach(c => {
+                    if (c.name && c.name !== '*' && !/^expr_\d+$/.test(c.name)) colSet.add(c.name.toLowerCase());
+                });
+                authoritativeCols[cteName] = colSet.size > 0 ? colSet : null;
+            } else {
+                // Star CTE is authoritative only if parser expanded '*' AND every dependency is authoritative
+                const hasRawStar = (ent.columns || []).some(c => c.name === '*');
+                const allDepsClosed = deps.length > 0 && deps.every(d => !!authoritativeCols[d]);
+                if (!hasRawStar && allDepsClosed && ent.columns && ent.columns.length > 0) {
+                    authoritativeCols[cteName] = new Set(ent.columns.map(c => c.name.toLowerCase()));
+                } else {
+                    authoritativeCols[cteName] = null;
+                }
+            }
+        });
+
+        // Also populate SELECT ... INTO #temp_table entities if any
+        Object.entries(parsedData.tables).forEach(([k, ent]) => {
+            if (ent && ent.type === 'temp_table' && ent.sql && authoritativeCols[k] === undefined) {
+                const hasRawStar = (ent.columns || []).some(c => c.name === '*');
+                const deps = getBlockDeps(k);
+                if (!hasRawStar && ent.columns && ent.columns.length > 0 && (deps.length === 0 || deps.every(d => !!authoritativeCols[d]))) {
+                    authoritativeCols[k] = new Set(ent.columns.map(c => c.name.toLowerCase()));
+                } else {
+                    authoritativeCols[k] = null;
+                }
+            }
+        });
+
+        const SQL_EXPR_SKIP_KW = new Set([
+            'SELECT', 'FROM', 'WHERE', 'GROUP', 'ORDER', 'BY', 'HAVING', 'AS', 'ON', 'AND', 'OR',
+            'NOT', 'IN', 'IS', 'NULL', 'LIKE', 'ILIKE', 'BETWEEN', 'EXISTS', 'CASE', 'WHEN', 'THEN',
+            'ELSE', 'END', 'ASC', 'DESC', 'DISTINCT', 'ALL', 'TOP', 'PERCENT', 'TIES', 'OVER',
+            'PARTITION', 'JOIN', 'INNER', 'LEFT', 'RIGHT', 'FULL', 'OUTER', 'CROSS', 'APPLY',
+            'CAST', 'CONVERT', 'TRY_CAST', 'TRY_CONVERT', 'COALESCE', 'ROW_NUMBER', 'RANK',
+            'DENSE_RANK', 'NTILE', 'COUNT', 'SUM', 'AVG', 'MIN', 'MAX', 'WITH', 'INTO', 'VALUES',
+            'SET', 'LIMIT', 'OFFSET', 'FETCH', 'NEXT', 'ONLY', 'USING', 'MATCHED', 'PIVOT', 'UNPIVOT'
+        ]);
+
+        const UNQUALIFIED_NON_COLS = new Set([
+            'TRUE', 'FALSE', 'UNKNOWN', 'DEFAULT', 'CURRENT_DATE', 'CURRENT_TIME', 'CURRENT_TIMESTAMP',
+            'CURRENT_USER', 'SESSION_USER', 'SYSTEM_USER', 'USER', 'SYSDATETIME', 'GETDATE', 'GETUTCDATE',
+            'ROW', 'ROWS', 'RANGE', 'GROUPS', 'UNBOUNDED', 'PRECEDING', 'FOLLOWING', 'CURRENT',
+            'FIRST', 'LAST', 'NULLS', 'ASC', 'DESC', 'ROLLUP', 'CUBE', 'GROUPING', 'SETS',
+            'FINAL', 'GLOBAL', 'ANY', 'SOME', 'OUT', 'OUTPUT', 'INSERTED', 'DELETED',
+            'VARCHAR', 'NVARCHAR', 'CHAR', 'NCHAR', 'INT', 'INTEGER', 'BIGINT', 'SMALLINT', 'TINYINT',
+            'DECIMAL', 'NUMERIC', 'FLOAT', 'REAL', 'MONEY', 'SMALLMONEY', 'DATE', 'DATETIME', 'DATETIME2',
+            'SMALLDATETIME', 'DATETIMEOFFSET', 'TIME', 'BIT', 'BINARY', 'VARBINARY', 'TEXT', 'NTEXT',
+            'XML', 'JSON', 'UNIQUEIDENTIFIER', 'SQL_VARIANT', 'INT64', 'INT32', 'UINT64', 'FLOAT32', 'FLOAT64', 'STRING'
+        ]);
+
+        const DATE_UNIT_FUNCS = new Set([
+            'DATEPART', 'DATEDIFF', 'DATEDIFF_BIG', 'DATEADD', 'DATENAME', 'DATETRUNC',
+            'TIMESTAMPDIFF', 'TIMESTAMPADD', 'EXTRACT'
+        ]);
+
+        const INTERVAL_UNITS = new Set([
+            'YEAR', 'YEARS', 'QUARTER', 'QUARTERS', 'MONTH', 'MONTHS', 'WEEK', 'WEEKS',
+            'DAY', 'DAYS', 'HOUR', 'HOURS', 'MINUTE', 'MINUTES', 'SECOND', 'SECONDS', 'MILLISECOND', 'MILLISECONDS'
+        ]);
+
+        const reportedMissingKeys = new Set();
+
+        const recordMissingColumnFinding = (bKey, clauseLabel, targetEntity, isDerived, missingCol, rawRef, tokOffset) => {
+            const dedupKey = `${bKey}:${targetEntity || '*'}:${missingCol}`;
+            if (reportedMissingKeys.has(dedupKey)) return;
+            reportedMissingKeys.add(dedupKey);
+
+            const lineNum = lineHelper.lineAt(tokOffset);
+            let entityKindLabel = 'table';
+            let validSet = null;
+            const linkedEntities = [bKey];
+
+            if (isDerived) {
+                entityKindLabel = `subquery '${targetEntity}'`;
+            } else if (targetEntity) {
+                const tEnt = parsedData.tables[targetEntity];
+                const kind = tEnt && tEnt.type === 'cte' ? 'CTE' : (tEnt && tEnt.type === 'temp_table' ? 'temp table' : 'table');
+                entityKindLabel = `${kind} '${targetEntity}'`;
+                validSet = authoritativeCols[targetEntity];
+                if (!linkedEntities.includes(targetEntity)) linkedEntities.unshift(targetEntity);
+            }
+
+            const message = targetEntity ?
+                `Column '${missingCol}' (referenced as '${rawRef}' in ${clauseLabel}) does not exist in ${entityKindLabel} (${formatBlockLabel(bKey)}).` :
+                `Column '${missingCol}' (in ${clauseLabel} of ${formatBlockLabel(bKey)}) does not exist in any table or CTE in scope.`;
+
+            const suggestion = targetEntity && validSet ?
+                buildMissingColSuggestion(missingCol, entityKindLabel, validSet) :
+                `Verify column '${missingCol}' against the schemas of tables/CTEs in ${formatBlockLabel(bKey)}.`;
+
+            addFinding({
+                id: `sem-missingcol-${bKey}-${targetEntity || 'scope'}-${missingCol}`,
+                category: CATEGORIES.SEMANTICS,
+                severity: 'high',
+                rule: 'Non-Existent Column',
+                block: bKey,
+                line: lineNum,
+                entities: linkedEntities,
+                table: targetEntity || null,
+                column: missingCol,
+                message: message,
+                suggestion: suggestion
+            });
+        };
+
+        const validateExpressionSlice = (exprToks, bKey, clauseLabel, scope, outerAliasMap) => {
+            let foundMissingOrInvalid = null;
+            const nonWs = exprToks.filter(t => t.type !== 'WHITESPACE' && t.type !== 'COMMENT');
+
+            for (let i = 0; i < nonWs.length; i++) {
+                const t = nonWs[i];
+
+                // Nested scalar / EXISTS / IN subquery: ( SELECT ... )
+                if (t.type === 'PUNCTUATION' && t.value === '(' &&
+                    i + 1 < nonWs.length && nonWs[i + 1].type === 'KEYWORD' &&
+                    (nonWs[i + 1].value === 'SELECT' || nonWs[i + 1].value === 'WITH')) {
+                    let d = 1;
+                    let k = i + 1;
+                    const subToks = [];
+                    while (k < nonWs.length && d > 0) {
+                        if (nonWs[k].type === 'PUNCTUATION' && nonWs[k].value === '(') d++;
+                        else if (nonWs[k].type === 'PUNCTUATION' && nonWs[k].value === ')') {
+                            d--;
+                            if (d === 0) break;
+                        }
+                        subToks.push(nonWs[k]);
+                        k++;
+                    }
+                    const combinedOuter = Object.assign({}, outerAliasMap || {}, scope.directAliasMap);
+                    validateSelectArmList(subToks, bKey, combinedOuter, true);
+                    i = k;
+                    continue;
+                }
+
+                // Skip CAST(... AS <type>), Postgres ::<type>, CONVERT(<type>, ...), DATEPART(<unit>, ...), and INTERVAL units
+                if (i > 0 && nonWs[i - 1].type === 'KEYWORD' && nonWs[i - 1].value === 'AS') continue;
+                if (i > 0 && nonWs[i - 1].value === '::') continue;
+                if (i >= 2 && nonWs[i - 1].value === '(' && ['CONVERT', 'TRY_CONVERT'].includes((nonWs[i - 2].value || '').toUpperCase())) continue;
+                if (i >= 2 && nonWs[i - 1].value === '(' && DATE_UNIT_FUNCS.has((nonWs[i - 2].value || '').toUpperCase())) continue;
+                if (!t.quoted && INTERVAL_UNITS.has((t.value || '').toUpperCase()) && i > 0 &&
+                    (nonWs[i - 1].type === 'NUMBER' || nonWs[i - 1].type === 'STRING' || (nonWs[i - 1].value || '').toUpperCase() === 'INTERVAL')) {
+                    continue;
+                }
+
+                if (t.type === 'IDENTIFIER' || (t.type === 'KEYWORD' && !SQL_EXPR_SKIP_KW.has(t.value))) {
+                    const firstName = cleanIdent(t);
+                    if (!firstName || firstName.startsWith('@') || firstName.startsWith('$') || firstName.startsWith('#')) continue;
+
+                    const chain = [firstName];
+                    const chainToks = [t];
+                    let endI = i;
+                    while (endI + 2 < nonWs.length && nonWs[endI + 1].value === '.') {
+                        const nxt = nonWs[endI + 2];
+                        if (nxt.value === '*') {
+                            chain.push('*');
+                            chainToks.push(nxt);
+                            endI += 2;
+                            break;
+                        }
+                        if (nxt.type === 'IDENTIFIER' || nxt.type === 'KEYWORD') {
+                            chain.push(cleanIdent(nxt));
+                            chainToks.push(nxt);
+                            endI += 2;
+                        } else {
+                            break;
+                        }
+                    }
+
+                    const isFollowedByParen = endI + 1 < nonWs.length && nonWs[endI + 1].value === '(';
+                    if (isFollowedByParen) {
+                        // Only check `alias.col.method(...)` if `chain[0]` is a known table alias and `chain.length >= 3`
+                        if (!(chain.length >= 3 && (scope.allAliases.has(chain[0]) || (outerAliasMap && outerAliasMap[chain[0]])))) {
+                            i = endI;
+                            continue;
+                        }
+                    }
+
+                    if (chain[chain.length - 1] === '*') {
+                        i = endI;
+                        continue;
+                    }
+
+                    if (chain.length >= 2) {
+                        let pfx = chain[chain.length - 2];
+                        let col = chain[chain.length - 1];
+                        let colTok = chainToks[chainToks.length - 1];
+
+                        if (chain.length >= 3 && (scope.allAliases.has(chain[0]) || (outerAliasMap && outerAliasMap[chain[0]]))) {
+                            pfx = chain[0];
+                            col = chain[1];
+                            colTok = chainToks[1];
+                        }
+
+                        if (scope.opaqueAliases.has(pfx)) {
+                            i = endI;
+                            continue;
+                        }
+
+                        if (scope.derivedColsMap[pfx]) {
+                            const dCols = scope.derivedColsMap[pfx];
+                            if (!dCols.has(col)) {
+                                recordMissingColumnFinding(bKey, clauseLabel, pfx, true, col, `${pfx}.${col}`, colTok.start);
+                                foundMissingOrInvalid = pfx;
+                            }
+                            i = endI;
+                            continue;
+                        }
+
+                        const resolvedEnt = scope.directAliasMap[pfx] || (outerAliasMap && outerAliasMap[pfx]) || null;
+                        if (resolvedEnt) {
+                            const validSet = authoritativeCols[resolvedEnt];
+                            if (validSet && !validSet.has(col)) {
+                                recordMissingColumnFinding(bKey, clauseLabel, resolvedEnt, false, col, `${pfx}.${col}`, colTok.start);
+                                foundMissingOrInvalid = resolvedEnt;
+                            } else if (invalidPropagatedCols[resolvedEnt] && invalidPropagatedCols[resolvedEnt].has(col)) {
+                                foundMissingOrInvalid = resolvedEnt;
+                            }
+                        }
+
+                        i = endI;
+                        continue;
+                    }
+
+                    // Unqualified identifier (`chain.length === 1`)
+                    const derivedSets = Object.values(scope.derivedColsMap);
+                    if (!scope.isCorrelatedSubquery && !scope.hasOpenSource && (scope.armEntities.length > 0 || derivedSets.length > 0)) {
+                        if (!t.quoted && UNQUALIFIED_NON_COLS.has((t.value || '').toUpperCase())) continue;
+                        if (scope.allowedAliases && scope.allowedAliases.has(firstName)) continue;
+
+                        const existsInEntity = scope.armEntities.some(entKey => {
+                            const vSet = authoritativeCols[entKey];
+                            return vSet && vSet.has(firstName);
+                        });
+                        const existsInDerived = derivedSets.some(dSet => dSet && dSet.has(firstName));
+                        if (!existsInEntity && !existsInDerived) {
+                            const singleTarget = (scope.armEntities.length === 1 && derivedSets.length === 0) ? scope.armEntities[0] : null;
+                            recordMissingColumnFinding(bKey, clauseLabel, singleTarget, false, firstName, firstName, t.start);
+                            foundMissingOrInvalid = singleTarget || scope.armEntities[0] || 'subquery';
+                        } else if (scope.armEntities.length === 1 && derivedSets.length === 0 && invalidPropagatedCols[scope.armEntities[0]] && invalidPropagatedCols[scope.armEntities[0]].has(firstName)) {
+                            foundMissingOrInvalid = scope.armEntities[0];
+                        }
+                    }
+                }
+            }
+            return foundMissingOrInvalid;
+        };
+
+        function validateSelectArmList(tokenStream, bKey, outerAliasMap, isCorrelatedSubquery) {
+            const arms = splitBlockSelectArms(tokenStream);
+            if (arms.length === 0) return;
+
+            const firstArmAnalyzed = analyzeBlockTokens(arms[0], 0, lineHelper);
+            const firstArmOutputAliases = new Set(firstArmAnalyzed.selectItems.map(si => si.colName));
+
+            arms.forEach((armToks, armIdx) => {
+                const scope = extractArmSourceScope(armToks, authoritativeCols, lineHelper);
+                scope.isCorrelatedSubquery = !!isCorrelatedSubquery;
+
+                // Validate any derived subqueries inside FROM / JOIN first
+                scope.derivedSubqueries.forEach(subToks => {
+                    validateSelectArmList(subToks, bKey, outerAliasMap, false);
+                });
+
+                const analyzedArm = armIdx === 0 ? firstArmAnalyzed : analyzeBlockTokens(armToks, 0, lineHelper);
+                const armOutputAliases = new Set(analyzedArm.selectItems.map(si => si.colName));
+
+                // 1. Validate SELECT items (allowing lateral references to earlier aliases in the same SELECT)
+                const seenSelectAliases = new Set();
+                analyzedArm.selectItems.forEach(si => {
+                    if (!si.isStar) {
+                        const exprToks = stripSelectItemAliasTokens(si.tokens);
+                        scope.allowedAliases = seenSelectAliases;
+                        const missingOrigin = validateExpressionSlice(exprToks, bKey, 'SELECT', scope, outerAliasMap);
+                        if (missingOrigin && !isCorrelatedSubquery) {
+                            if (!invalidPropagatedCols[bKey]) invalidPropagatedCols[bKey] = new Set();
+                            invalidPropagatedCols[bKey].add(si.colName);
+                            const ownerEnt = parsedData.tables[bKey];
+                            if (ownerEnt && ownerEnt.columns) {
+                                ownerEnt.columns.forEach(ec => {
+                                    if (ec.name && ec.name.toLowerCase() === si.colName) {
+                                        ec.isMissing = true;
+                                        ec.missingFrom = missingOrigin;
+                                    }
+                                });
+                            }
+                        }
+                    }
+                    if (si.colName) seenSelectAliases.add(si.colName);
+                });
+
+                // 2. Validate JOIN ON predicates
+                scope.allowedAliases = new Set();
+                scope.onSegments.forEach(onToks => {
+                    validateExpressionSlice(onToks, bKey, 'JOIN ON', scope, outerAliasMap);
+                });
+
+                // 3. Validate WHERE predicates (allowing lateral SELECT aliases in dialects like ClickHouse only if explicitly aliased)
+                scope.allowedAliases = armOutputAliases;
+                if (analyzedArm.clauses.where.length > 0) {
+                    validateExpressionSlice(analyzedArm.clauses.where, bKey, 'WHERE', scope, outerAliasMap);
+                }
+
+                // 4. Validate GROUP BY & HAVING
+                if (analyzedArm.clauses.groupBy.length > 0) {
+                    validateExpressionSlice(analyzedArm.clauses.groupBy, bKey, 'GROUP BY', scope, outerAliasMap);
+                }
+                if (analyzedArm.clauses.having.length > 0) {
+                    validateExpressionSlice(analyzedArm.clauses.having, bKey, 'HAVING', scope, outerAliasMap);
+                }
+
+                // 5. Validate ORDER BY (union-wide aliases from arm 0 + current arm aliases)
+                if (analyzedArm.clauses.orderBy.length > 0) {
+                    scope.allowedAliases = new Set([...firstArmOutputAliases, ...armOutputAliases]);
+                    validateExpressionSlice(analyzedArm.clauses.orderBy, bKey, 'ORDER BY', scope, outerAliasMap);
+                }
+            });
+        }
+
+        const forwardBlockKeys = [...cteOrder, ...(blocks.main_query_output ? ['main_query_output'] : [])];
+        forwardBlockKeys.forEach(bKey => {
+            const blk = blocks[bKey];
+            if (!blk || !blk.tokens) return;
+            validateSelectArmList(blk.tokens, bKey, null, false);
         });
 
         // Sort findings by severity then line number

@@ -1,5 +1,6 @@
 <!DOCTYPE html>
 <html lang="en">
+
 <head>
     <meta charset="UTF-8">
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
@@ -9,6 +10,7 @@
     <link rel="apple-touch-icon" href="icon-192.png">
     <link rel="stylesheet" href="styles.css">
 </head>
+
 <body>
     <header class="app-header">
         <div class="header-left">
@@ -22,7 +24,8 @@
             </div>
         </div>
         <div class="header-actions">
-            <select id="example-select" class="toolbar-select" aria-label="Load preset SQL and schema" title="Load preset SQL and schema">
+            <select id="example-select" class="toolbar-select" aria-label="Load preset SQL and schema"
+                title="Load preset SQL and schema">
                 <option value="" disabled selected>Load example...</option>
                 <optgroup label="Default Examples">
                     <option value="bom">Weather Stations</option>
@@ -30,10 +33,13 @@
                     <option value="redundancy">Redundancy Audit</option>
                 </optgroup>
             </select>
-            <button type="button" class="toolbar-btn toolbar-btn--dark" id="btn-save-config" title="Save SQL, DDL, and layout to JSON">Save</button>
-            <button type="button" class="toolbar-btn toolbar-btn--dark" id="btn-import-config" title="Import saved session JSON">Import</button>
+            <button type="button" class="toolbar-btn toolbar-btn--dark" id="btn-save-config"
+                title="Save SQL, DDL, and layout to JSON">Save</button>
+            <button type="button" class="toolbar-btn toolbar-btn--dark" id="btn-import-config"
+                title="Import saved session JSON">Import</button>
             <input type="file" id="file-import-config" accept=".json,.mindmap" style="display: none;">
-            <button type="button" class="toolbar-btn toolbar-btn--dark" id="btn-clear-all" title="Clear inputs and diagram">Clear</button>
+            <button type="button" class="toolbar-btn toolbar-btn--dark" id="btn-clear-all"
+                title="Clear inputs and diagram">Clear</button>
         </div>
     </header>
 
@@ -46,15 +52,46 @@
                         <button type="button" class="bom-tab active" data-tab="sql-tab">SQL Query</button>
                         <button type="button" class="bom-tab" data-tab="ddl-tab">DDL Schema</button>
                     </div>
-                    <button type="button" class="btn-primary" id="btn-parse-sql" title="Parse SQL and render lineage graph (Ctrl+Enter)">Parse Query</button>
+                    <button type="button" class="btn-primary" id="btn-parse-sql"
+                        title="Parse SQL and render lineage graph (Ctrl+Enter)">Parse Query</button>
                 </div>
 
                 <div class="bom-tab-content active" id="sql-tab">
-                    <textarea id="sql-input" class="code-textarea" spellcheck="false" placeholder="WITH cte_name AS (&#10;    SELECT id, name FROM table_a&#10;)&#10;SELECT c.name, b.order_id&#10;FROM cte_name c&#10;INNER JOIN table_b b ON c.id = b.customer_id;"></textarea>
+                    <div class="query-chain-toolbar">
+                        <button type="button" class="toolbar-btn toolbar-btn-compact" id="btn-add-query"
+                            title="Add an isolated query block to chain lineage">+ Add Query</button>
+                        <span class="query-chain-meta" id="query-chain-meta"></span>
+                    </div>
+
+                    <div id="saved-queries-list" class="saved-queries-list"></div>
+
+                    <div id="active-query-editor" class="active-query-editor">
+                        <div class="active-query-header">
+                            <input type="text" id="active-query-name" class="query-name-input" value="Query 1"
+                                aria-label="Query name" placeholder="Query name">
+                            <div class="active-query-actions">
+                                <button type="button" class="toolbar-btn toolbar-btn-compact" id="btn-save-query"
+                                    title="Save this query as a block">Save Query</button>
+                                <button type="button" class="toolbar-btn toolbar-btn-compact" id="btn-cancel-query-edit"
+                                    style="display: none;" title="Discard changes to this saved query">Cancel</button>
+                            </div>
+                        </div>
+                        <textarea id="sql-input" class="code-textarea" spellcheck="false"
+                            placeholder="WITH cte_name AS (&#10;    SELECT id, name FROM table_a&#10;)&#10;SELECT c.name, b.order_id&#10;FROM cte_name c&#10;INNER JOIN table_b b ON c.id = b.customer_id;"></textarea>
+                    </div>
+
+                    <div id="ddl-views-section" class="ddl-views-section" style="display: none;">
+                        <button type="button" class="ddl-views-toggle" id="btn-toggle-ddl-views" aria-expanded="false">
+                            <span>DDL Views (<span id="ddl-views-count">0</span>)</span>
+                            <span class="ddl-views-chevron" id="ddl-views-chevron">+</span>
+                        </button>
+                        <div id="ddl-views-list" class="ddl-views-list" style="display: none;"></div>
+                    </div>
                 </div>
 
                 <div class="bom-tab-content" id="ddl-tab">
-                    <textarea id="ddl-input" class="code-textarea" spellcheck="false" placeholder="CREATE TABLE table_a (&#10;    id INT PRIMARY KEY,&#10;    name VARCHAR(100) NOT NULL&#10;);&#10;&#10;CREATE TABLE table_b (&#10;    order_id INT PRIMARY KEY,&#10;    customer_id INT,&#10;    FOREIGN KEY (customer_id) REFERENCES table_a(id)&#10;);"></textarea>
+                    <textarea id="ddl-input" class="code-textarea" spellcheck="false"
+                        placeholder="CREATE TABLE table_a (&#10;    id INT PRIMARY KEY,&#10;    name VARCHAR(100) NOT NULL&#10;);&#10;&#10;CREATE VIEW vw_example AS&#10;SELECT id, name FROM table_a;&#10;-- Views extracted automatically to SQL Query tab; stored procedures ignored."></textarea>
                 </div>
             </div>
 
@@ -65,7 +102,8 @@
                 </div>
 
                 <div id="bulk-explorer-sidebar" class="bulk-explorer" style="display: none;">
-                    <input type="text" id="bulk-search" class="bulk-search-input" placeholder="Filter tables, views, procedures...">
+                    <input type="text" id="bulk-search" class="bulk-search-input"
+                        placeholder="Filter tables, views, procedures...">
                     <div class="explorer-tree" id="explorer-tree"></div>
                 </div>
             </div>
@@ -87,30 +125,39 @@
         <section class="panel center-panel">
             <div class="canvas-toolbar">
                 <div class="toolbar-group">
-                    <button type="button" class="toolbar-btn toggle-btn" id="btn-toggle-spotlight" title="Highlight connected lineage on hover">Spotlight</button>
-                    <button type="button" class="toolbar-btn toggle-btn active" id="btn-toggle-cte-joins" title="Toggle CTE join edges">CTE Joins</button>
-                    <button type="button" class="toolbar-btn toggle-btn active" id="btn-toggle-final-joins" title="Toggle final query join edges">Output Joins</button>
+                    <button type="button" class="toolbar-btn toggle-btn" id="btn-toggle-spotlight"
+                        title="Highlight connected lineage on hover">Spotlight</button>
+                    <button type="button" class="toolbar-btn toggle-btn active" id="btn-toggle-cte-joins"
+                        title="Toggle CTE join edges">CTE Joins</button>
+                    <button type="button" class="toolbar-btn toggle-btn active" id="btn-toggle-final-joins"
+                        title="Toggle final query join edges">Output Joins</button>
                     <label class="toolbar-choice-check" title="Show all columns without 12-row truncation">
                         <input type="checkbox" id="chk-show-all-cols">
                         <span>All Columns</span>
                     </label>
-                    <button type="button" class="toolbar-btn btn-unhide" id="btn-reset-hidden" style="display: none;" title="Restore hidden nodes">
+                    <button type="button" class="toolbar-btn btn-unhide" id="btn-reset-hidden" style="display: none;"
+                        title="Restore hidden nodes">
                         Unhide (<span id="hidden-count">0</span>)
                     </button>
                 </div>
                 <div class="toolbar-group">
-                    <button type="button" class="toolbar-btn" id="btn-fit-view" title="Reset zoom and pan">Reset View</button>
+                    <button type="button" class="toolbar-btn" id="btn-fit-view" title="Reset zoom and pan">Reset
+                        View</button>
                     <span class="toolbar-sep"></span>
-                    <button type="button" class="toolbar-btn" id="btn-open-table-sources" title="Table usage and column summary">Table Sources</button>
-                    <button type="button" class="toolbar-btn btn-audit-trigger" id="btn-open-optimize-modal" title="Run SQL optimization and anti-pattern audit">
+                    <button type="button" class="toolbar-btn" id="btn-open-table-sources"
+                        title="Table usage and column summary">Table Sources</button>
+                    <button type="button" class="toolbar-btn btn-audit-trigger" id="btn-open-optimize-modal"
+                        title="Run SQL optimization and anti-pattern audit">
                         <span>Query Audit</span>
                         <span class="audit-count-pill" id="audit-toolbar-badge">0</span>
                     </button>
-                    <button type="button" class="toolbar-btn" id="btn-open-legend-modal" title="Diagram legend and controls">Legend</button>
+                    <button type="button" class="toolbar-btn" id="btn-open-legend-modal"
+                        title="Diagram legend and controls">Legend</button>
                     <span class="toolbar-sep"></span>
                     <button type="button" class="toolbar-btn" id="btn-export-svg" title="Download SVG">SVG</button>
                     <button type="button" class="toolbar-btn" id="btn-export-png" title="Download PNG">PNG</button>
-                    <button type="button" class="toolbar-btn" id="btn-open-mermaid-modal" title="Export Mermaid flowchart">Mermaid</button>
+                    <button type="button" class="toolbar-btn" id="btn-open-mermaid-modal"
+                        title="Export Mermaid flowchart">Mermaid</button>
                 </div>
             </div>
 
@@ -149,7 +196,8 @@
                     Provide the <code>CREATE TABLE</code> definition for this table.
                 </p>
                 <div id="ddl-modal-error" class="bom-modal-error" style="display: none;"></div>
-                <textarea id="ddl-modal-textarea" class="code-textarea modal-textarea" spellcheck="false" placeholder="CREATE TABLE table_name (&#10;    id INT PRIMARY KEY,&#10;    column_name VARCHAR(100)&#10;);"></textarea>
+                <textarea id="ddl-modal-textarea" class="code-textarea modal-textarea" spellcheck="false"
+                    placeholder="CREATE TABLE table_name (&#10;    id INT PRIMARY KEY,&#10;    column_name VARCHAR(100)&#10;);"></textarea>
             </div>
             <div class="bom-modal-footer">
                 <button type="button" class="toolbar-btn" id="btn-cancel-ddl-modal">Cancel</button>
@@ -168,17 +216,25 @@
             <div class="bom-modal-body legend-modal-body">
                 <h4>Node Types</h4>
                 <div class="legend-grid">
-                    <div class="legend-card"><strong style="color: #003366;">[TABLE]</strong><span>Base source table</span></div>
-                    <div class="legend-card"><strong style="color: #006644;">[CTE]</strong><span>WITH query block</span></div>
-                    <div class="legend-card"><strong style="color: #6D28D9;">[TEMP]</strong><span>Temp table</span></div>
-                    <div class="legend-card"><strong style="color: #B43E00;">[OUTPUT]</strong><span>Final SELECT result</span></div>
+                    <div class="legend-card"><strong style="color: #003366;">[TABLE]</strong><span>Base source
+                            table</span></div>
+                    <div class="legend-card"><strong style="color: #006644;">[CTE]</strong><span>WITH query block</span>
+                    </div>
+                    <div class="legend-card"><strong style="color: #0F766E;">[VIEW]</strong><span>DDL or query view</span>
+                    </div>
+                    <div class="legend-card"><strong style="color: #6D28D9;">[TEMP]</strong><span>Temp table</span>
+                    </div>
+                    <div class="legend-card"><strong style="color: #B43E00;">[OUTPUT]</strong><span>Final SELECT
+                            result</span></div>
                 </div>
 
                 <h4>Edges &amp; Labels</h4>
                 <ul>
                     <li><strong>Solid line:</strong> Join relationship between tables or CTEs.</li>
                     <li><strong>Dashed line:</strong> Column-level or table-level data flow.</li>
-                    <li><strong><code>alias (&larr; src)</code>:</strong> Column renamed via <code>AS</code> or <code>=</code>.</li>
+                    <li><strong><code>alias (&larr; src)</code>:</strong> Column renamed via <code>AS</code> or
+                        <code>=</code>.
+                    </li>
                 </ul>
 
                 <h4>Controls</h4>
@@ -201,7 +257,8 @@
         <div class="bom-modal" style="width: 980px;">
             <div class="bom-modal-header">
                 <h3>SQL Query Audit &amp; Optimisation</h3>
-                <button type="button" class="bom-modal-close" id="btn-close-optimize-modal" title="Close">&times;</button>
+                <button type="button" class="bom-modal-close" id="btn-close-optimize-modal"
+                    title="Close">&times;</button>
             </div>
             <div class="bom-modal-body" style="max-height: 78vh; overflow-y: auto;">
                 <div class="audit-cat-bar" role="tablist" aria-label="Audit categories">
@@ -236,7 +293,10 @@
                 <div class="modal-subheader">
                     <strong id="opt-query-header-text">Refactored &amp; Annotated SQL (All Findings)</strong>
                     <div class="modal-subheader-actions">
-                        <label class="toolbar-choice-check" title="Comment out unreferenced CTEs and unused CTE columns while keeping valid SQL syntax">
+                        <select id="audit-query-select" class="toolbar-select audit-query-select"
+                            style="display: none;" aria-label="Filter audit by query"></select>
+                        <label class="toolbar-choice-check"
+                            title="Comment out unreferenced CTEs and unused CTE columns while keeping valid SQL syntax">
                             <input type="checkbox" id="chk-auto-prune-cte" checked>
                             <span>Prune unused CTEs &amp; columns</span>
                         </label>
@@ -244,7 +304,8 @@
                     </div>
                 </div>
 
-                <textarea class="code-textarea modal-textarea" id="opt-query-output" readonly spellcheck="false" style="height: 270px;"></textarea>
+                <textarea class="code-textarea modal-textarea" id="opt-query-output" readonly spellcheck="false"
+                    style="height: 270px;"></textarea>
             </div>
             <div class="bom-modal-footer">
                 <button type="button" class="toolbar-btn" id="btn-cancel-optimize-modal">Close</button>
@@ -258,7 +319,8 @@
         <div class="bom-modal" style="width: 920px;">
             <div class="bom-modal-header">
                 <h3 id="table-sources-header-text">Table Sources</h3>
-                <button type="button" class="bom-modal-close" id="btn-close-table-sources" title="Close">&times;</button>
+                <button type="button" class="bom-modal-close" id="btn-close-table-sources"
+                    title="Close">&times;</button>
             </div>
             <div class="bom-modal-body" style="max-height: 75vh; overflow-y: auto; padding: 0;">
                 <div id="table-sources-report-content" class="table-sources-report-content">
@@ -278,20 +340,23 @@
         <div class="bom-modal" style="max-width: 780px; width: 92%;">
             <div class="bom-modal-header">
                 <h3>Mermaid Export</h3>
-                <button type="button" class="bom-modal-close" id="btn-close-mermaid-modal" title="Close">&times;</button>
+                <button type="button" class="bom-modal-close" id="btn-close-mermaid-modal"
+                    title="Close">&times;</button>
             </div>
             <div class="bom-modal-body">
                 <div class="modal-subheader">
                     <strong>flowchart LR</strong>
                     <button type="button" class="toolbar-btn" id="btn-copy-mermaid">Copy</button>
                 </div>
-                <textarea class="code-textarea modal-textarea" id="mermaid-output" readonly spellcheck="false" style="height: 360px;"></textarea>
+                <textarea class="code-textarea modal-textarea" id="mermaid-output" readonly spellcheck="false"
+                    style="height: 360px;"></textarea>
             </div>
         </div>
     </div>
 
     <script src="parser.js"></script>
     <script src="audit.js"></script>
+    <script src="workspace.js"></script>
     <script src="presets.js"></script>
     <script src="app.js"></script>
     <script>
@@ -302,4 +367,5 @@
         }
     </script>
 </body>
+
 </html>

@@ -1,4 +1,4 @@
-const CACHE_NAME = 'sql-mind-map-v3';
+const CACHE_NAME = 'sql-mind-map-v4';
 const ASSETS_TO_CACHE = [
   './',
   './index.html',
@@ -6,6 +6,7 @@ const ASSETS_TO_CACHE = [
   './app.js',
   './parser.js',
   './audit.js',
+  './workspace.js',
   './presets.js',
   './manifest.json'
 ];
