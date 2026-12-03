@@ -20,7 +20,8 @@
         `^\\s*CREATE\\s+(?:OR\\s+REPLACE\\s+)?TABLE\\s+(?:IF\\s+NOT\\s+EXISTS\\s+)?${QUALIFIED_NAME}\\s*(?:WITH\\s*\\([\\s\\S]*?\\)\\s*)?AS\\s+(?=SELECT\\b|WITH\\b|\\()`,
         'i'
     );
-    const ROUTINE_RE = /^\s*(?:CREATE\s+OR\s+ALTER|CREATE\s+OR\s+REPLACE|CREATE|ALTER)\s+(?:PROC|PROCEDURE|FUNCTION|TRIGGER)\b/i;
+    const PROC_START_RE = /^\s*(?:CREATE\s+OR\s+ALTER|CREATE\s+OR\s+REPLACE|CREATE|ALTER)\s+PROC(?:EDURE)?\b/i;
+    const OTHER_ROUTINE_RE = /^\s*(?:CREATE\s+OR\s+ALTER|CREATE\s+OR\s+REPLACE|CREATE|ALTER)\s+(?:FUNCTION|TRIGGER)\b/i;
 
     function cleanPart(part) {
         return (part || '').trim().replace(/^[\[`"]|[\]`"]$/g, '');
@@ -34,7 +35,163 @@
         return parts.length ? parts[parts.length - 1] : cleanPart(qualified);
     }
 
-    // Detect `CREATE VIEW name AS <body>` or `CREATE TABLE name AS <select>` headers
+    // Strip outer/nested T-SQL control-flow BEGIN / END wrappers while preserving CASE...END and BEGIN TRAN
+    function unwrapProcBody(bodySql) {
+        if (!bodySql || !bodySql.trim()) return '';
+        const tokens = SQLMindMapParser.tokenizeSQL(bodySql);
+        const dropIndices = new Set();
+        let parenDepth = 0;
+        let caseDepth = 0;
+        const beginStack = [];
+
+        for (let i = 0; i < tokens.length; i++) {
+            const t = tokens[i];
+            if (t.type === 'PUNCTUATION' && t.value === '(') {
+                parenDepth++;
+                continue;
+            }
+            if (t.type === 'PUNCTUATION' && t.value === ')' && parenDepth > 0) {
+                parenDepth--;
+                continue;
+            }
+            if (parenDepth !== 0) continue;
+
+            if (t.type === 'KEYWORD' && t.value === 'GO') {
+                dropIndices.add(i);
+                continue;
+            }
+
+            if (t.type === 'KEYWORD' && t.value === 'CASE') {
+                caseDepth++;
+                continue;
+            }
+
+            if (t.type === 'KEYWORD' && t.value === 'BEGIN') {
+                let k = i + 1;
+                while (k < tokens.length && (tokens[k].type === 'WHITESPACE' || tokens[k].type === 'COMMENT')) k++;
+                const nextUp = k < tokens.length ? (tokens[k].value || '').toUpperCase() : '';
+                if (['TRAN', 'TRANSACTION', 'DISTRIBUTED', 'DIALOG', 'CONVERSATION', 'WORK'].includes(nextUp) ||
+                    (tokens[k] && tokens[k].type === 'PUNCTUATION' && tokens[k].value === ';')) {
+                    continue;
+                }
+                dropIndices.add(i);
+                beginStack.push(i);
+                if (nextUp === 'TRY' || nextUp === 'CATCH') {
+                    dropIndices.add(k);
+                }
+                continue;
+            }
+
+            if (t.type === 'KEYWORD' && t.value === 'END') {
+                if (caseDepth > 0) {
+                    caseDepth--;
+                    continue;
+                }
+                if (beginStack.length > 0) {
+                    beginStack.pop();
+                    dropIndices.add(i);
+                    let k = i + 1;
+                    while (k < tokens.length && (tokens[k].type === 'WHITESPACE' || tokens[k].type === 'COMMENT')) k++;
+                    const nextUp = k < tokens.length ? (tokens[k].value || '').toUpperCase() : '';
+                    if (nextUp === 'TRY' || nextUp === 'CATCH') {
+                        dropIndices.add(k);
+                    }
+                    let semi = (nextUp === 'TRY' || nextUp === 'CATCH') ? k + 1 : k;
+                    while (semi < tokens.length && tokens[semi].type === 'WHITESPACE') semi++;
+                    if (semi < tokens.length && tokens[semi].type === 'PUNCTUATION' && tokens[semi].value === ';') {
+                        dropIndices.add(semi);
+                    }
+                }
+            }
+        }
+
+        const out = [];
+        for (let i = 0; i < tokens.length; i++) {
+            if (!dropIndices.has(i)) {
+                out.push(tokens[i].original || tokens[i].value);
+            } else {
+                out.push(' ');
+            }
+        }
+        return out.join('');
+    }
+
+    // Detect `CREATE [OR ALTER] PROC[EDURE] name [params...] AS <body>`
+    function detectProcHeader(sqlText) {
+        if (!sqlText || !PROC_START_RE.test(SQLMindMapParser.stripCommentsSafe(sqlText))) return null;
+        const tokens = SQLMindMapParser.tokenizeSQL(sqlText);
+        let i = 0;
+        const skipWs = (idx) => {
+            while (idx < tokens.length && (tokens[idx].type === 'WHITESPACE' || tokens[idx].type === 'COMMENT')) idx++;
+            return idx;
+        };
+
+        i = skipWs(i);
+        // Skip CREATE / ALTER / OR / REPLACE
+        while (i < tokens.length && tokens[i].type === 'KEYWORD' && ['CREATE', 'ALTER'].includes(tokens[i].value)) {
+            i = skipWs(i + 1);
+            if (i < tokens.length && (tokens[i].value || '').toUpperCase() === 'OR') {
+                i = skipWs(i + 1);
+                if (i < tokens.length && ['ALTER', 'REPLACE'].includes((tokens[i].value || '').toUpperCase())) {
+                    i = skipWs(i + 1);
+                }
+            }
+        }
+        if (i >= tokens.length || tokens[i].type !== 'KEYWORD' || !['PROC', 'PROCEDURE'].includes(tokens[i].value)) {
+            return null;
+        }
+        i = skipWs(i + 1);
+
+        const nameParts = [];
+        while (i < tokens.length) {
+            const tk = tokens[i];
+            if (tk.type === 'WHITESPACE' || tk.type === 'COMMENT') { i++; continue; }
+            if (tk.type === 'IDENTIFIER' || (tk.type === 'KEYWORD' && tk.value !== 'AS' && tk.value !== 'WITH')) {
+                nameParts.push(cleanPart(tk.cleanValue || tk.original || tk.value));
+                i++;
+                const dotCheck = skipWs(i);
+                if (dotCheck < tokens.length && tokens[dotCheck].value === '.') {
+                    i = dotCheck + 1;
+                } else {
+                    break;
+                }
+            } else {
+                break;
+            }
+        }
+        if (nameParts.length === 0) return null;
+        const displayName = nameParts[nameParts.length - 1];
+
+        // Scan at parenDepth 0 until top-level AS separating header/params from procedure body
+        let depth = 0;
+        let asTokIdx = -1;
+        while (i < tokens.length) {
+            const tk = tokens[i];
+            if (tk.type === 'PUNCTUATION' && tk.value === '(') depth++;
+            else if (tk.type === 'PUNCTUATION' && tk.value === ')' && depth > 0) depth--;
+            else if (depth === 0 && tk.type === 'KEYWORD' && tk.value === 'AS') {
+                asTokIdx = i;
+                break;
+            }
+            i++;
+        }
+        if (asTokIdx === -1) return null;
+
+        const bodyStart = tokens[asTokIdx].end;
+        const header = sqlText.slice(0, bodyStart).trim();
+        const body = sqlText.slice(bodyStart).trim();
+        return {
+            kind: 'procedure',
+            key: displayName.toLowerCase(),
+            displayName,
+            explicitCols: [],
+            header,
+            body,
+            unwrappedBody: unwrapProcBody(body)
+        };
+    }
+
+    // Detect `CREATE VIEW name AS <body>`, `CREATE TABLE name AS <select>`, or `CREATE PROCEDURE ... AS <body>`
     function detectObjectHeader(sqlText) {
         const clean = SQLMindMapParser.stripCommentsSafe(sqlText || '');
         const trimmedLead = clean.replace(/^[\s;]+/, '');
@@ -67,12 +224,15 @@
                 body: trimmedLead.slice(cm[0].length).replace(/;\s*$/, '')
             };
         }
+
+        const pm = detectProcHeader(sqlText);
+        if (pm) return pm;
         return null;
     }
 
-    // Split DDL text into table DDL (for parseDDL), view definitions, and ignored routines (procs/functions/triggers)
+    // Split DDL text into table DDL (for parseDDL), view definitions, procedure definitions, and ignored routines
     function extractDDLObjects(ddlText) {
-        const result = { tableDDL: ddlText || '', views: [], ignoredRoutines: [] };
+        const result = { tableDDL: ddlText || '', views: [], procedures: [], ignoredRoutines: [] };
         if (!ddlText || !ddlText.trim()) return result;
 
         const statements = SQLMindMapParser.splitBulkScript(ddlText);
@@ -83,8 +243,8 @@
             const clean = SQLMindMapParser.stripCommentsSafe(stmt).trim();
             if (!clean) return;
 
-            if (ROUTINE_RE.test(clean)) {
-                const nm = clean.match(/\b(?:PROC|PROCEDURE|FUNCTION|TRIGGER)\s+((?:(?:\[[^\]]+\]|"[^"]+"|`[^`]+`|[\w#$@]+)\s*\.\s*)*(?:\[[^\]]+\]|"[^"]+"|`[^`]+`|[\w#$@]+))/i);
+            if (OTHER_ROUTINE_RE.test(clean)) {
+                const nm = clean.match(/\b(?:FUNCTION|TRIGGER)\s+((?:(?:\[[^\]]+\]|"[^"]+"|`[^`]+`|[\w#$@]+)\s*\.\s*)*(?:\[[^\]]+\]|"[^"]+"|`[^`]+`|[\w#$@]+))/i);
                 result.ignoredRoutines.push(nm ? lastNamePart(nm[1]) : 'routine');
                 removedAny = true;
                 return;
@@ -106,6 +266,23 @@
                 removedAny = true;
                 return;
             }
+
+            if (header && header.kind === 'procedure') {
+                const existingPIdx = result.procedures.findIndex(p => p.key === header.key);
+                const procObj = {
+                    key: header.key,
+                    name: header.displayName,
+                    sql: stmt.trim(),
+                    body: header.body,
+                    unwrappedBody: header.unwrappedBody,
+                    header: header.header
+                };
+                if (existingPIdx >= 0) result.procedures[existingPIdx] = procObj;
+                else result.procedures.push(procObj);
+                removedAny = true;
+                return;
+            }
+
             tableParts.push(stmt);
         });
 
@@ -115,10 +292,39 @@
         return result;
     }
 
-    // Parse one isolated query unit (query, CREATE VIEW, or CTAS) and audit it before any key renaming
+    // Discover permanent table targets written by a procedure body (INSERT INTO, SELECT INTO, UPDATE, MERGE)
+    function extractProcWriteTargets(parsed) {
+        const writes = [];
+        if (!parsed || !parsed.tables) return writes;
+        Object.entries(parsed.tables).forEach(([k, ent]) => {
+            if (!ent || ent.type === 'cte' || ent.type === 'output' || k.startsWith('#')) return;
+            const isFlowTarget = (parsed.flows || []).some(f => f.target === k);
+            if ((ent.sql || isFlowTarget) && !writes.includes(k)) {
+                writes.push(k);
+            }
+        });
+        return writes;
+    }
+
+    function detectExplicitExecCalls(sqlText, procByKey) {
+        const found = new Set();
+        if (!sqlText || !procByKey) return found;
+        const clean = SQLMindMapParser.stripCommentsSafe(sqlText);
+        const re = /\bEXEC(?:UTE)?\s+((?:(?:\[[^\]]+\]|"[^"]+"|`[^`]+`|[\w#$@]+)\s*\.\s*)*(?:\[[^\]]+\]|"[^"]+"|`[^`]+`|[\w#$@]+))/gi;
+        let m;
+        while ((m = re.exec(clean)) !== null) {
+            const pKey = lastNamePart(m[1]).toLowerCase();
+            if (procByKey[pKey]) found.add(pKey);
+        }
+        return found;
+    }
+
+    // Parse one isolated query unit (query, CREATE VIEW, CTAS, or CREATE PROCEDURE) before key renaming
     function parseUnit(unit, ddlSchemas) {
         const header = detectObjectHeader(unit.sql);
-        const auditSql = header ? header.body : unit.sql;
+        const auditSql = unit.kind === 'procedure' ?
+            (unit.unwrappedBody || (header ? header.unwrappedBody : unit.sql)) :
+            (header ? (header.unwrappedBody || header.body) : unit.sql);
         const parsed = SQLMindMapParser.parseSQL(auditSql, ddlSchemas);
 
         // Apply explicit view column list e.g. CREATE VIEW v (a, b) AS SELECT ...
@@ -128,8 +334,17 @@
             });
         }
 
+        // For procedure units that already write to permanent tables, drop stray main_query_output from SET/diagnostic SELECTs
+        const isProcUnit = unit.kind === 'procedure' || (header && header.kind === 'procedure');
+        const procWrites = isProcUnit ? extractProcWriteTargets(parsed) : [];
+        if (isProcUnit && procWrites.length > 0 && parsed.tables.main_query_output) {
+            delete parsed.tables.main_query_output;
+            parsed.flows = (parsed.flows || []).filter(f => f.source !== 'main_query_output' && f.target !== 'main_query_output');
+            parsed.joins = (parsed.joins || []).filter(j => j.blockOwner !== 'main_query_output');
+        }
+
         let audit = null;
-        if (SQLMindMapAudit) {
+        if (SQLMindMapAudit && !isProcUnit) {
             try {
                 audit = SQLMindMapAudit.auditSQL(auditSql, parsed, ddlSchemas);
             } catch (err) {
@@ -142,13 +357,14 @@
             audit,
             auditSql,
             header,
-            target: header ? header.key : null,
-            targetDisplayName: header ? header.displayName : null,
+            procWrites,
+            target: (header && header.kind !== 'procedure') ? header.key : null,
+            targetDisplayName: (header && header.kind !== 'procedure') ? header.displayName : null,
             targetKind: header ? header.kind : null
         };
     }
 
-    // Columns a unit produces for downstream queries (views, CTAS, SELECT ... INTO)
+    // Columns a unit produces for downstream queries (views, CTAS, INSERT INTO, SELECT ... INTO)
     function collectProducedSchemas(unitResult) {
         const produced = {};
         const parsed = unitResult.parsed;
@@ -179,6 +395,12 @@
             if (!ent || ent.type === 'cte' || ent.type === 'output' || ent.sql) return;
             if (k === 'main_query_output') return;
             keys.add(k);
+        });
+        (parsed.flows || []).forEach(f => {
+            const srcEnt = parsed.tables[f.source];
+            if (srcEnt && srcEnt.type !== 'cte' && srcEnt.type !== 'output' && !f.source.startsWith('#')) {
+                keys.add(f.source);
+            }
         });
         return keys;
     }
@@ -251,7 +473,7 @@
         return (name || '').toLowerCase().replace(/[^a-z0-9]+/g, '_').replace(/^_+|_+$/g, '').slice(0, 32);
     }
 
-    function runWorkspacePass(units, viewByKey, baseDDL, prevProducedSchemas) {
+    function runWorkspacePass(units, viewByKey, procByKey, procByWriteTarget, explicitProcKeys, includeUnreferencedDeps, baseDDL, prevProducedSchemas) {
         const results = units.map(u => {
             const ownTargets = new Set(u.producedKeys || []);
             const synth = {};
@@ -273,12 +495,34 @@
                     targetKeys.push(tk);
                 }
             });
+            (r.procWrites || []).forEach(wk => {
+                if (!targetKeys.includes(wk)) targetKeys.push(wk);
+            });
             units[i].producedKeys = targetKeys;
             targetKeys.forEach(tk => definedTargets.add(tk));
             Object.assign(nextProduced, produced);
         });
 
-        let addedView = false;
+        let addedDep = false;
+
+        // 1. Always include DDL procedures explicitly called via EXEC/EXECUTE
+        explicitProcKeys.forEach(pKey => {
+            const p = procByKey[pKey];
+            if (p && !units.some(u => u.kind === 'procedure' && u.procKey === pKey)) {
+                units.push({
+                    id: `proc:${p.key}`,
+                    name: p.name,
+                    sql: p.sql,
+                    unwrappedBody: p.unwrappedBody,
+                    kind: 'procedure',
+                    procKey: p.key,
+                    isUnreferencedDep: false
+                });
+                addedDep = true;
+            }
+        });
+
+        // 2. Include DDL views and (when toggled ON) unreferenced DDL stored procedures defining upstream tables
         results.forEach(r => {
             referencedSourceKeys(r.parsed).forEach(k => {
                 if (viewByKey[k] && !definedTargets.has(k) && !units.some(u => u.kind === 'view' && u.viewKey === k)) {
@@ -291,21 +535,39 @@
                         viewKey: v.key
                     });
                     definedTargets.add(k);
-                    addedView = true;
+                    addedDep = true;
+                } else if (includeUnreferencedDeps && procByWriteTarget[k] && !definedTargets.has(k)) {
+                    procByWriteTarget[k].forEach(p => {
+                        if (!units.some(u => u.kind === 'procedure' && u.procKey === p.key)) {
+                            units.push({
+                                id: `proc:${p.key}`,
+                                name: p.name,
+                                sql: p.sql,
+                                unwrappedBody: p.unwrappedBody,
+                                kind: 'procedure',
+                                procKey: p.key,
+                                isUnreferencedDep: !explicitProcKeys.has(p.key)
+                            });
+                            (p.writes || []).forEach(wk => definedTargets.add(wk));
+                            addedDep = true;
+                        }
+                    });
                 }
             });
         });
 
         const signature = JSON.stringify(Object.keys(nextProduced).sort().map(k => [k, nextProduced[k].columns.map(c => c.name)]));
-        return { results, nextProduced, addedView, signature };
+        return { results, nextProduced, addedDep, signature };
     }
 
     /**
      * Build merged lineage across isolated query units.
      * @param {Array<{id:string,name:string,sql:string}>} queries
      * @param {string} ddlText
+     * @param {{includeUnreferencedDeps?:boolean}} options
      */
-    function buildWorkspaceLineage(queries, ddlText) {
+    function buildWorkspaceLineage(queries, ddlText, options = {}) {
+        const includeUnreferencedDeps = options.includeUnreferencedDeps !== false;
         const ddlObjects = extractDDLObjects(ddlText || '');
         const baseDDL = SQLMindMapParser.parseDDL(ddlObjects.tableDDL || '');
 
@@ -322,23 +584,91 @@
         const viewByKey = {};
         ddlObjects.views.forEach(v => { viewByKey[v.key] = v; });
 
-        // Iterative passes: parse units, include referenced DDL views, and feed produced schemas downstream
+        const procByKey = {};
+        const procByWriteTarget = {};
+        const explicitProcKeys = new Set();
+
+        ddlObjects.procedures.forEach(p => {
+            procByKey[p.key] = p;
+            const parsedProc = SQLMindMapParser.parseSQL(p.unwrappedBody || '', baseDDL);
+            p.writes = extractProcWriteTargets(parsedProc);
+            p.reads = Array.from(referencedSourceKeys(parsedProc));
+            p.writes.forEach(wt => {
+                if (!procByWriteTarget[wt]) procByWriteTarget[wt] = [];
+                procByWriteTarget[wt].push(p);
+            });
+        });
+
+        units.forEach(u => {
+            detectExplicitExecCalls(u.sql, procByKey).forEach(pk => explicitProcKeys.add(pk));
+            const hdr = detectObjectHeader(u.sql);
+            if (hdr && hdr.kind === 'procedure') {
+                u.kind = 'procedure';
+                u.procKey = hdr.key;
+                u.unwrappedBody = hdr.unwrappedBody;
+            }
+        });
+
+        // Iterative passes: parse units, include referenced views & procedures, and feed produced schemas downstream
         let producedSchemas = {};
         let prevSignature = null;
         let results = [];
 
         for (let pass = 0; pass < 8; pass++) {
-            const step = runWorkspacePass(units, viewByKey, baseDDL, producedSchemas);
+            const step = runWorkspacePass(
+                units,
+                viewByKey,
+                procByKey,
+                procByWriteTarget,
+                explicitProcKeys,
+                includeUnreferencedDeps,
+                baseDDL,
+                producedSchemas
+            );
             results = step.results;
             producedSchemas = step.nextProduced;
-            if (!step.addedView && step.signature === prevSignature) break;
+            if (!step.addedDep && step.signature === prevSignature) break;
             prevSignature = step.signature;
         }
 
         // Final pass results must align with the final units array
         if (results.length !== units.length) {
-            const finalStep = runWorkspacePass(units, viewByKey, baseDDL, producedSchemas);
+            const finalStep = runWorkspacePass(
+                units,
+                viewByKey,
+                procByKey,
+                procByWriteTarget,
+                explicitProcKeys,
+                includeUnreferencedDeps,
+                baseDDL,
+                producedSchemas
+            );
             results = finalStep.results;
+        }
+
+        // Compute all unreferenced DDL procedures that could supply upstream lineage for active tables
+        const unreferencedProcKeys = new Set();
+        const probeTargets = new Set();
+        const userDefinedTargets = new Set();
+        results.forEach((r, idx) => {
+            if (units[idx].kind === 'procedure') return;
+            referencedSourceKeys(r.parsed).forEach(rk => probeTargets.add(rk));
+            if (r.target) userDefinedTargets.add(r.target);
+        });
+        const queue = Array.from(probeTargets);
+        const visitedTargets = new Set();
+        while (queue.length > 0) {
+            const tk = queue.shift();
+            if (visitedTargets.has(tk)) continue;
+            visitedTargets.add(tk);
+            if (userDefinedTargets.has(tk)) continue;
+            const producers = procByWriteTarget[tk] || [];
+            producers.forEach(p => {
+                if (!explicitProcKeys.has(p.key)) unreferencedProcKeys.add(p.key);
+                (p.reads || []).forEach(rk => {
+                    if (!visitedTargets.has(rk)) queue.push(rk);
+                });
+            });
         }
 
         const isMulti = units.length > 1;
@@ -351,7 +681,9 @@
             const r = results[idx];
             const parsed = r.parsed;
 
-            let slug = u.kind === 'view' ? `v_${slugifyName(u.viewKey)}` : `q${idx + 1}`;
+            let slug = u.kind === 'view' ?
+                `v_${slugifyName(u.viewKey)}` :
+                (u.kind === 'procedure' ? `p_${slugifyName(u.procKey || u.name)}` : `q${idx + 1}`);
             while (usedSlugs.has(slug)) slug += '_';
             usedSlugs.add(slug);
 
@@ -370,35 +702,37 @@
 
             const mapKey = applyKeyRename(parsed, renameMap);
             u.renameMap = renameMap;
-            u.outputKey = mapKey('main_query_output');
+            u.outputKey = parsed.tables[mapKey('main_query_output')] ? mapKey('main_query_output') : null;
 
-            // Annotate entities with their defining query
+            // Annotate entities with their defining query / view / stored procedure
             Object.entries(parsed.tables).forEach(([k, ent]) => {
-                const isOwned = ent.type === 'cte' || ent.type === 'output' || ent.sql || k === u.outputKey;
+                const isFlowTarget = (parsed.flows || []).some(f => f.target === k);
+                const isOwned = ent.type === 'cte' || ent.type === 'output' || ent.sql || (u.kind === 'procedure' && isFlowTarget) || (u.outputKey && k === u.outputKey);
                 if (isOwned) {
-                    ent.definedIn = u.name;
+                    ent.definedIn = u.kind === 'procedure' ? `${u.name} (Stored Proc)` : u.name;
                     ent.definedInId = u.id;
+                    if (u.isUnreferencedDep) ent.fromUnreferencedProc = true;
                 }
-                if (k === u.outputKey) {
+                if (u.outputKey && k === u.outputKey) {
                     if (r.target) {
                         ent.type = r.targetKind === 'view' ? 'view' : 'table';
                         ent.name = r.targetDisplayName;
                         ent.hasDDL = true;
                     } else if (isMulti) {
-                        ent.name = u.name;
+                        ent.name = u.kind === 'procedure' ? `${u.name} (Proc Output)` : u.name;
                     }
                 }
             });
 
-            // Merge entities: producers (entities with SQL bodies) take precedence over plain references
+            // Merge entities: producers (entities with SQL bodies or procedure targets) take precedence over plain references
             Object.entries(parsed.tables).forEach(([k, ent]) => {
                 const existing = merged.tables[k];
                 if (!existing) {
                     merged.tables[k] = ent;
                     return;
                 }
-                const incomingProduces = !!ent.sql || ent.type === 'view';
-                const existingProduces = !!existing.sql || existing.type === 'view';
+                const incomingProduces = !!ent.sql || ent.type === 'view' || !!ent.definedIn;
+                const existingProduces = !!existing.sql || existing.type === 'view' || !!existing.definedIn;
                 if (incomingProduces && !existingProduces) {
                     if (!ent.rawDDL && existing.rawDDL) ent.rawDDL = existing.rawDDL;
                     merged.tables[k] = ent;
@@ -480,7 +814,9 @@
             ddlObjects,
             units,
             unitSummaries,
-            includedViewKeys: units.filter(u => u.kind === 'view').map(u => u.viewKey)
+            includedViewKeys: units.filter(u => u.kind === 'view').map(u => u.viewKey),
+            includedProcKeys: units.filter(u => u.kind === 'procedure').map(u => u.procKey),
+            unreferencedProcKeys: Array.from(unreferencedProcKeys)
         };
     }
 

@@ -8,6 +8,8 @@ let nextQuerySeq = 1;
 let editingQueryId = null;
 let isQueryEditorOpen = true;
 let ddlViewsExpanded = false;
+let ddlProcsExpanded = false;
+let showUnreferencedDeps = true;
 let currentEngine = 'svg';
 
 // Canvas Pan & Zoom & Drag State
@@ -1428,7 +1430,7 @@ function renderNativeSVGCanvas(parsedData, keepExistingPositions = false) {
         evt.preventDefault();
         const zoomFactor = evt.deltaY < 0 ? 1.15 : (1 / 1.15);
         let newZoom = currentCanvasZoom * zoomFactor;
-        if (newZoom < 0.15) newZoom = 0.15;
+        if (newZoom < 0.03) newZoom = 0.03;
         if (newZoom > 5.0) newZoom = 5.0;
 
         const rect = svg.getBoundingClientRect();
@@ -1458,6 +1460,228 @@ function renderNativeSVGCanvas(parsedData, keepExistingPositions = false) {
     cyContainer.appendChild(svg);
     updateViewportTransform(viewportGroup);
     updateHiddenNodesUI();
+}
+
+function fitCanvasToContent() {
+    const cyContainer = document.getElementById('cy-canvas');
+    if (!cyContainer || !currentParsedData || !currentParsedData.tables) return;
+
+    let minX = Infinity;
+    let minY = Infinity;
+    let maxX = -Infinity;
+    let maxY = -Infinity;
+
+    Object.keys(currentParsedData.tables).forEach(key => {
+        if (hiddenNodeKeys.has(key)) return;
+        const pos = persistentNodePositions[key];
+        if (!pos) return;
+        if (pos.x < minX) minX = pos.x;
+        if (pos.y < minY) minY = pos.y;
+        if (pos.x + pos.width > maxX) maxX = pos.x + pos.width;
+        if (pos.y + pos.height > maxY) maxY = pos.y + pos.height;
+    });
+
+    if (!isFinite(minX) || !isFinite(minY)) return;
+
+    const rect = cyContainer.getBoundingClientRect();
+    const vw = rect.width || 800;
+    const vh = rect.height || 600;
+    const bw = Math.max(1, maxX - minX);
+    const bh = Math.max(1, maxY - minY);
+    const pad = 48;
+
+    const fitZoom = Math.max(0.03, Math.min(1.0, Math.min((vw - pad * 2) / bw, (vh - pad * 2) / bh)));
+    currentCanvasZoom = fitZoom;
+    currentCanvasPanX = (vw - bw * fitZoom) / 2 - minX * fitZoom;
+    currentCanvasPanY = (vh - bh * fitZoom) / 2 - minY * fitZoom;
+    updateViewportTransform();
+}
+
+function applySpaciousAutoLayout(parsedData) {
+    if (!parsedData || !parsedData.tables) return;
+    const visibleKeys = Object.keys(parsedData.tables).filter(k => !hiddenNodeKeys.has(k));
+    if (visibleKeys.length === 0) return;
+
+    const depthCache = {};
+    const computeDepth = (key, visited = new Set()) => {
+        if (depthCache[key] !== undefined) return depthCache[key];
+        const ent = parsedData.tables[key];
+        if (!ent) {
+            depthCache[key] = 0;
+            return 0;
+        }
+        const ups = parsedData.flows
+            .filter(f => f.target === key && f.source !== key && parsedData.tables[f.source] && !hiddenNodeKeys.has(f.source))
+            .map(f => f.source);
+        if (ent.type === 'table' && ups.length === 0) {
+            depthCache[key] = 0;
+            return 0;
+        }
+        if (visited.has(key)) return 0;
+        visited.add(key);
+
+        let maxUp = -1;
+        ups.forEach(upKey => {
+            const d = computeDepth(upKey, new Set(visited));
+            if (d > maxUp) maxUp = d;
+        });
+        let calc = maxUp + 1;
+        if ((ent.type === 'cte' || ent.type === 'view') && calc < 1) calc = 1;
+        if (ent.type === 'output' && calc < 1) calc = 2;
+        depthCache[key] = calc;
+        return calc;
+    };
+
+    visibleKeys.forEach(k => computeDepth(k));
+
+    let maxNonOutputDepth = 0;
+    visibleKeys.forEach(k => {
+        const ent = parsedData.tables[k];
+        if (ent && ent.type !== 'output' && depthCache[k] > maxNonOutputDepth) {
+            maxNonOutputDepth = depthCache[k];
+        }
+    });
+
+    const columnsByDepth = {};
+    visibleKeys.forEach(k => {
+        const ent = parsedData.tables[k];
+        const d = (ent && ent.type === 'output') ? Math.max(depthCache[k], maxNonOutputDepth + 1) : depthCache[k];
+        depthCache[k] = d;
+        if (!columnsByDepth[d]) columnsByDepth[d] = [];
+        columnsByDepth[d].push(k);
+    });
+
+    // Build adjacency map for edge counts & barycenter ordering
+    const neighbors = {};
+    const degreeCount = {};
+    visibleKeys.forEach(k => {
+        neighbors[k] = new Set();
+        degreeCount[k] = 0;
+    });
+    (parsedData.flows || []).forEach(f => {
+        if (neighbors[f.source] && neighbors[f.target] && f.source !== f.target) {
+            neighbors[f.source].add(f.target);
+            neighbors[f.target].add(f.source);
+            degreeCount[f.source]++;
+            degreeCount[f.target]++;
+        }
+    });
+    (parsedData.joins || []).forEach(j => {
+        if (neighbors[j.source] && neighbors[j.target] && j.source !== j.target) {
+            neighbors[j.source].add(j.target);
+            neighbors[j.target].add(j.source);
+            degreeCount[j.source]++;
+            degreeCount[j.target]++;
+        }
+    });
+
+    const sortedDepths = Object.keys(columnsByDepth).map(d => parseInt(d, 10)).sort((a, b) => a - b);
+    sortedDepths.forEach(d => {
+        columnsByDepth[d].sort((a, b) => {
+            const diff = (degreeCount[b] || 0) - (degreeCount[a] || 0);
+            return diff !== 0 ? diff : a.localeCompare(b);
+        });
+    });
+
+    // Barycenter ordering pass helper (keeps functions out of loops)
+    const orderLayerByNeighbors = (layerKeys, rankLookup, preferredDirDepth, targetDepth) => {
+        const scored = layerKeys.map((k, origIdx) => {
+            let sum = 0;
+            let count = 0;
+            neighbors[k].forEach(nb => {
+                if (rankLookup[nb] !== undefined && (targetDepth === null || depthCache[nb] === targetDepth || (preferredDirDepth < 0 ? depthCache[nb] < targetDepth : depthCache[nb] > targetDepth))) {
+                    sum += rankLookup[nb];
+                    count++;
+                }
+            });
+            return { key: k, score: count > 0 ? (sum / count) : (origIdx + 0.5) };
+        });
+        scored.sort((a, b) => a.score - b.score || a.key.localeCompare(b.key));
+        return scored.map(item => item.key);
+    };
+
+    const buildRankLookup = () => {
+        const map = {};
+        sortedDepths.forEach(d => {
+            columnsByDepth[d].forEach((k, idx) => { map[k] = idx; });
+        });
+        return map;
+    };
+
+    for (let sweep = 0; sweep < 2; sweep++) {
+        let ranks = buildRankLookup();
+        for (let i = 1; i < sortedDepths.length; i++) {
+            const d = sortedDepths[i];
+            columnsByDepth[d] = orderLayerByNeighbors(columnsByDepth[d], ranks, -1, d);
+            ranks = buildRankLookup();
+        }
+        for (let i = sortedDepths.length - 2; i >= 0; i--) {
+            const d = sortedDepths[i];
+            columnsByDepth[d] = orderLayerByNeighbors(columnsByDepth[d], ranks, 1, d);
+            ranks = buildRankLookup();
+        }
+    }
+
+    const showAllCols = document.getElementById('chk-show-all-cols') && document.getElementById('chk-show-all-cols').checked;
+    const nodeWidth = 330;
+    const heights = {};
+    visibleKeys.forEach(k => {
+        const colList = (parsedData.tables[k] && parsedData.tables[k].columns) ? parsedData.tables[k].columns : [];
+        const displayLimit = showAllCols ? colList.length : Math.min(colList.length, 12);
+        heights[k] = Math.max(140, displayLimit * 20 + 56);
+    });
+
+    // Place each column with generous vertical gaps scaled by node connectivity & column heights
+    const colHeights = {};
+    let maxColHeight = 0;
+    const colVerticalPositions = {};
+
+    sortedDepths.forEach(d => {
+        const colKeys = columnsByDepth[d];
+        let yCursor = 0;
+        const ys = [];
+        colKeys.forEach((k, idx) => {
+            ys.push(yCursor);
+            const h = heights[k];
+            const deg = degreeCount[k] || 0;
+            const vGap = idx < colKeys.length - 1 ? Math.max(150, 120 + Math.min(180, deg * 22)) : 0;
+            yCursor += h + vGap;
+        });
+        colVerticalPositions[d] = ys;
+        colHeights[d] = yCursor;
+        if (yCursor > maxColHeight) maxColHeight = yCursor;
+    });
+
+    // Compute horizontal X positions with generous gaps scaled by inter-column edge count
+    let xCursor = 80;
+    sortedDepths.forEach((d, colIdx) => {
+        const colKeys = columnsByDepth[d];
+        const yOffset = Math.max(60, 60 + (maxColHeight - colHeights[d]) / 2);
+
+        colKeys.forEach((k, idx) => {
+            persistentNodePositions[k] = {
+                x: xCursor,
+                y: yOffset + colVerticalPositions[d][idx],
+                width: nodeWidth,
+                height: heights[k]
+            };
+        });
+
+        let crossEdges = 0;
+        if (colIdx < sortedDepths.length - 1) {
+            const nextDepth = sortedDepths[colIdx + 1];
+            colKeys.forEach(k => {
+                neighbors[k].forEach(nb => {
+                    if (depthCache[nb] >= nextDepth) crossEdges++;
+                });
+            });
+        }
+        const hGap = Math.max(360, Math.min(760, 320 + crossEdges * 28));
+        xCursor += nodeWidth + hGap;
+    });
+
+    renderNativeSVGCanvas(parsedData, true);
+    fitCanvasToContent();
 }
 
 // Global Drag & Pan Controller (`mousemove` and `mouseup` on window)
@@ -1983,6 +2207,7 @@ document.addEventListener('DOMContentLoaded', () => {
             if (targetId === 'view-tab-svg' || targetId === 'sql-tab') {
                 const ddlVal = document.getElementById('ddl-input') ? document.getElementById('ddl-input').value : '';
                 renderDDLViewsSection(ddlVal);
+                renderDDLProcsSection(ddlVal);
                 const queriesForParse = getWorkspaceQueriesForParse();
                 if (queriesForParse.length > 0 && currentParsedData && ddlVal !== lastParsedDDLText) {
                     lastParsedDDLText = ddlVal;
@@ -1999,10 +2224,12 @@ document.addEventListener('DOMContentLoaded', () => {
             clearTimeout(ddlDebounceTimer);
             ddlDebounceTimer = setTimeout(() => {
                 renderDDLViewsSection(ddlBoxEl.value);
+                renderDDLProcsSection(ddlBoxEl.value);
             }, 220);
         });
         ddlBoxEl.addEventListener('change', () => {
             renderDDLViewsSection(ddlBoxEl.value);
+            renderDDLProcsSection(ddlBoxEl.value);
             const queriesForParse = getWorkspaceQueriesForParse();
             if (queriesForParse.length > 0 || currentParsedData) {
                 lastParsedDDLText = ddlBoxEl.value;
@@ -2124,9 +2351,17 @@ document.addEventListener('DOMContentLoaded', () => {
             const includedViews = (currentWorkspaceResult && currentWorkspaceResult.includedViewKeys) ?
                 currentWorkspaceResult.includedViewKeys.length :
                 0;
+            const includedProcs = (currentWorkspaceResult && currentWorkspaceResult.includedProcKeys) ?
+                currentWorkspaceResult.includedProcKeys.length :
+                0;
+            const hiddenProcs = (!showUnreferencedDeps && currentWorkspaceResult && currentWorkspaceResult.unreferencedProcKeys) ?
+                currentWorkspaceResult.unreferencedProcKeys.length :
+                0;
             const parts = [];
             if (qCount > 0) parts.push(`${qCount} saved quer${qCount === 1 ? 'y' : 'ies'}`);
             if (includedViews > 0) parts.push(`${includedViews} view${includedViews === 1 ? '' : 's'} linked`);
+            if (includedProcs > 0) parts.push(`${includedProcs} proc${includedProcs === 1 ? '' : 's'} linked`);
+            if (hiddenProcs > 0) parts.push(`${hiddenProcs} unref proc hidden`);
             metaEl.textContent = parts.join(' \u00b7 ');
         }
 
@@ -2265,6 +2500,69 @@ document.addEventListener('DOMContentLoaded', () => {
         });
     }
 
+    function renderDDLProcsSection(ddlText) {
+        const section = document.getElementById('ddl-procs-section');
+        const listEl = document.getElementById('ddl-procs-list');
+        const countEl = document.getElementById('ddl-procs-count');
+        const btnToggle = document.getElementById('btn-toggle-ddl-procs');
+        const chevronEl = document.getElementById('ddl-procs-chevron');
+        if (!section || !listEl) return;
+
+        const ddlObjs = window.SQLMindMapWorkspace ?
+            window.SQLMindMapWorkspace.extractDDLObjects(ddlText || '') :
+            { views: [], procedures: [], ignoredRoutines: [] };
+
+        const procs = (currentWorkspaceResult && currentWorkspaceResult.ddlObjects && currentWorkspaceResult.ddlObjects.procedures) ?
+            currentWorkspaceResult.ddlObjects.procedures :
+            (ddlObjs.procedures || []);
+        if (countEl) countEl.textContent = String(procs.length);
+
+        if (procs.length === 0) {
+            section.style.display = 'none';
+            listEl.innerHTML = '';
+            return;
+        }
+
+        section.style.display = 'block';
+        listEl.style.display = ddlProcsExpanded ? 'flex' : 'none';
+        if (btnToggle) btnToggle.setAttribute('aria-expanded', ddlProcsExpanded ? 'true' : 'false');
+        if (chevronEl) chevronEl.textContent = ddlProcsExpanded ? '\u2212' : '+';
+
+        const includedSet = new Set(
+            (currentWorkspaceResult && currentWorkspaceResult.includedProcKeys) ?
+                currentWorkspaceResult.includedProcKeys :
+                []
+        );
+        const hiddenUnrefSet = new Set(
+            (!showUnreferencedDeps && currentWorkspaceResult && currentWorkspaceResult.unreferencedProcKeys) ?
+                currentWorkspaceResult.unreferencedProcKeys :
+                []
+        );
+
+        listEl.innerHTML = '';
+        procs.forEach(p => {
+            const isIncluded = includedSet.has(p.key);
+            const isHiddenUnref = hiddenUnrefSet.has(p.key);
+            const statusClass = isIncluded ? 'referenced' : (isHiddenUnref ? 'hidden-dep' : 'available');
+            const statusLabel = isIncluded ? 'Active' : (isHiddenUnref ? 'Hidden' : 'Available');
+            const writesLine = (p.writes && p.writes.length > 0) ?
+                `<div class="ddl-proc-writes">Writes: ${escapeHTML(p.writes.join(', '))}</div>` :
+                '';
+
+            const card = document.createElement('div');
+            card.className = 'ddl-view-card';
+            card.innerHTML = `
+                <div class="ddl-view-card-header">
+                    <span class="ddl-proc-name">${escapeHTML(p.name)}</span>
+                    <span class="ddl-view-status ${statusClass}">${statusLabel}</span>
+                </div>
+                ${writesLine}
+                <pre class="ddl-view-sql">${escapeHTML(p.sql)}</pre>
+            `;
+            listEl.appendChild(card);
+        });
+    }
+
     function saveActiveQuery(openNextBlank) {
         const sqlEl = document.getElementById('sql-input');
         const nameEl = document.getElementById('active-query-name');
@@ -2350,6 +2648,15 @@ document.addEventListener('DOMContentLoaded', () => {
         });
     }
 
+    const btnToggleDdlProcs = document.getElementById('btn-toggle-ddl-procs');
+    if (btnToggleDdlProcs) {
+        btnToggleDdlProcs.addEventListener('click', () => {
+            ddlProcsExpanded = !ddlProcsExpanded;
+            const ddlEl = document.getElementById('ddl-input');
+            renderDDLProcsSection(ddlEl ? ddlEl.value : '');
+        });
+    }
+
     function runEngineSafe() {
         try {
             setStatus('');
@@ -2360,13 +2667,16 @@ document.addEventListener('DOMContentLoaded', () => {
 
             const workspaceQueries = getWorkspaceQueriesForParse();
             if (window.SQLMindMapWorkspace) {
-                const ws = window.SQLMindMapWorkspace.buildWorkspaceLineage(workspaceQueries, ddlText);
+                const ws = window.SQLMindMapWorkspace.buildWorkspaceLineage(workspaceQueries, ddlText, {
+                    includeUnreferencedDeps: showUnreferencedDeps
+                });
                 currentWorkspaceResult = ws;
                 currentDDLSchemas = ws.ddlSchemas;
                 currentAuditResult = ws.auditResult;
                 updateAuditToolbarBadge(currentAuditResult);
                 renderSavedQueriesList();
                 renderDDLViewsSection(ddlText);
+                renderDDLProcsSection(ddlText);
                 renderMindMap(ws.parsedData, false);
             } else {
                 const sqlEl = document.getElementById('sql-input');
@@ -2578,6 +2888,25 @@ document.addEventListener('DOMContentLoaded', () => {
         updateViewportTransform();
     });
 
+    const btnAutoLayout = document.getElementById('btn-auto-layout');
+    if (btnAutoLayout) {
+        btnAutoLayout.addEventListener('click', () => {
+            if (currentParsedData && currentEngine === 'svg') {
+                applySpaciousAutoLayout(currentParsedData);
+            }
+        });
+    }
+
+    const btnToggleUnrefDeps = document.getElementById('btn-toggle-unreferenced-deps');
+    if (btnToggleUnrefDeps) {
+        btnToggleUnrefDeps.addEventListener('click', () => {
+            showUnreferencedDeps = !showUnreferencedDeps;
+            btnToggleUnrefDeps.classList.toggle('active', showUnreferencedDeps);
+            persistentNodePositions = {};
+            runEngineSafe();
+        });
+    }
+
     const btnSaveConfig = document.getElementById('btn-save-config');
     if (btnSaveConfig) {
         btnSaveConfig.addEventListener('click', () => {
@@ -2601,6 +2930,7 @@ document.addEventListener('DOMContentLoaded', () => {
                 spotlightEnabled: isSpotlightEnabled || false,
                 cteJoinsVisible: showCteJoins || false,
                 finalJoinsVisible: showFinalJoins || false,
+                unreferencedDepsVisible: showUnreferencedDeps !== false,
                 selectedExample: selectEl ? selectEl.value : ''
             };
 
@@ -2687,6 +3017,12 @@ document.addEventListener('DOMContentLoaded', () => {
                         if (btnToggleFinal) btnToggleFinal.classList.toggle('active', showFinalJoins);
                     }
 
+                    if (data.unreferencedDepsVisible !== undefined) {
+                        showUnreferencedDeps = Boolean(data.unreferencedDepsVisible);
+                        const btnUnref = document.getElementById('btn-toggle-unreferenced-deps');
+                        if (btnUnref) btnUnref.classList.toggle('active', showUnreferencedDeps);
+                    }
+
                     runEngineSafe();
                     setStatus(`Imported ${file.name}`);
                 } catch (err) {
@@ -2711,6 +3047,10 @@ document.addEventListener('DOMContentLoaded', () => {
         editingQueryId = null;
         isQueryEditorOpen = true;
         ddlViewsExpanded = false;
+        ddlProcsExpanded = false;
+        showUnreferencedDeps = true;
+        const btnUnref = document.getElementById('btn-toggle-unreferenced-deps');
+        if (btnUnref) btnUnref.classList.add('active');
         currentWorkspaceResult = null;
         persistentNodePositions = {};
         entityCustomColors = {};
@@ -2722,6 +3062,7 @@ document.addEventListener('DOMContentLoaded', () => {
         updateAuditToolbarBadge(null);
         renderSavedQueriesList();
         renderDDLViewsSection('');
+        renderDDLProcsSection('');
         const cyContainer = document.getElementById('cy-canvas');
         if (cyContainer) cyContainer.innerHTML = '';
         const emptyState = document.getElementById('canvas-empty-state');
@@ -2825,7 +3166,9 @@ document.addEventListener('DOMContentLoaded', () => {
 
         let ws = currentWorkspaceResult;
         if (!ws && window.SQLMindMapWorkspace) {
-            ws = window.SQLMindMapWorkspace.buildWorkspaceLineage(workspaceQueries, ddlText);
+            ws = window.SQLMindMapWorkspace.buildWorkspaceLineage(workspaceQueries, ddlText, {
+                includeUnreferencedDeps: showUnreferencedDeps
+            });
             currentWorkspaceResult = ws;
         }
 
@@ -2840,7 +3183,7 @@ document.addEventListener('DOMContentLoaded', () => {
                 let optsHtml = `<option value="all">All Queries (${units.length})</option>`;
                 units.forEach(u => {
                     const cnt = u.audit ? u.audit.findings.length : 0;
-                    const tag = u.kind === 'view' ? '[VIEW] ' : '';
+                    const tag = u.kind === 'view' ? '[VIEW] ' : (u.kind === 'procedure' ? '[PROC] ' : '');
                     optsHtml += `<option value="${escapeHTML(u.id)}">${escapeHTML(tag + u.name)} (${cnt})</option>`;
                 });
                 auditQuerySelect.innerHTML = optsHtml;
@@ -2971,11 +3314,14 @@ document.addEventListener('DOMContentLoaded', () => {
         }
 
         if (btnApplyOptQuery) {
-            const canApply = (units.length === 1 && units[0].kind !== 'view') || (selectedUnit && selectedUnit.kind !== 'view');
+            const canApply = (units.length === 1 && units[0].kind !== 'view' && units[0].kind !== 'procedure') ||
+                (selectedUnit && selectedUnit.kind !== 'view' && selectedUnit.kind !== 'procedure');
             btnApplyOptQuery.disabled = !canApply;
             btnApplyOptQuery.title = canApply ?
                 'Apply refactored SQL to editor' :
-                (selectedUnit && selectedUnit.kind === 'view' ? 'DDL views are edited in the DDL Schema tab' : 'Select a specific query from the dropdown to apply changes');
+                ((selectedUnit && (selectedUnit.kind === 'view' || selectedUnit.kind === 'procedure')) ?
+                    'DDL views and stored procedures are edited in the DDL Schema tab' :
+                    'Select a specific query from the dropdown to apply changes');
         }
 
         const headerText = document.getElementById('opt-query-header-text');
@@ -3088,7 +3434,9 @@ document.addEventListener('DOMContentLoaded', () => {
                 const ddlEl = document.getElementById('ddl-input');
                 const ddlText = ddlEl ? ddlEl.value : '';
                 if (window.SQLMindMapWorkspace) {
-                    dataForReport = window.SQLMindMapWorkspace.buildWorkspaceLineage(getWorkspaceQueriesForParse(), ddlText).parsedData;
+                    dataForReport = window.SQLMindMapWorkspace.buildWorkspaceLineage(getWorkspaceQueriesForParse(), ddlText, {
+                        includeUnreferencedDeps: showUnreferencedDeps
+                    }).parsedData;
                 } else {
                     const ddlSchemas = SQLMindMapParser.parseDDL(ddlText);
                     dataForReport = SQLMindMapParser.parseSQL(combinedSql, ddlSchemas);

@@ -1600,6 +1600,13 @@ textarea:focus-visible {
     color: #0F766E;
 }
 
+.ddl-proc-name {
+    font-family: var(--font-mono);
+    font-size: 12px;
+    font-weight: 700;
+    color: #6D28D9;
+}
+
 .ddl-view-status {
     font-size: 11px;
     font-weight: 700;
@@ -1614,10 +1621,25 @@ textarea:focus-visible {
     border: 1px solid #5EEAD4;
 }
 
+.ddl-view-status.hidden-dep {
+    background-color: #FEF3C7;
+    color: #92400E;
+    border: 1px solid #F59E0B;
+}
+
 .ddl-view-status.available {
     background-color: #F1F5F9;
     color: var(--gov-ink-muted);
     border: 1px solid var(--gov-border-control);
+}
+
+.ddl-proc-writes {
+    padding: 4px 8px;
+    font-size: 11px;
+    font-weight: 600;
+    color: var(--gov-ink-secondary);
+    background-color: #F8FAFC;
+    border-bottom: 1px solid var(--gov-border-subtle);
 }
 
 .ddl-view-sql {

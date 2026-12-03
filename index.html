@@ -87,11 +87,19 @@
                         </button>
                         <div id="ddl-views-list" class="ddl-views-list" style="display: none;"></div>
                     </div>
+
+                    <div id="ddl-procs-section" class="ddl-views-section" style="display: none;">
+                        <button type="button" class="ddl-views-toggle" id="btn-toggle-ddl-procs" aria-expanded="false">
+                            <span>DDL Stored Procedures (<span id="ddl-procs-count">0</span>)</span>
+                            <span class="ddl-views-chevron" id="ddl-procs-chevron">+</span>
+                        </button>
+                        <div id="ddl-procs-list" class="ddl-views-list" style="display: none;"></div>
+                    </div>
                 </div>
 
                 <div class="bom-tab-content" id="ddl-tab">
                     <textarea id="ddl-input" class="code-textarea" spellcheck="false"
-                        placeholder="CREATE TABLE table_a (&#10;    id INT PRIMARY KEY,&#10;    name VARCHAR(100) NOT NULL&#10;);&#10;&#10;CREATE VIEW vw_example AS&#10;SELECT id, name FROM table_a;&#10;-- Views extracted automatically to SQL Query tab; stored procedures ignored."></textarea>
+                        placeholder="CREATE TABLE table_a (&#10;    id INT PRIMARY KEY,&#10;    name VARCHAR(100) NOT NULL&#10;);&#10;&#10;CREATE VIEW vw_example AS&#10;SELECT id, name FROM table_a;&#10;&#10;CREATE PROCEDURE usp_build_summary AS&#10;BEGIN&#10;    INSERT INTO summary_table SELECT id, name FROM vw_example;&#10;END;&#10;-- Views &amp; stored procedures are extracted automatically to the SQL Query tab."></textarea>
                 </div>
             </div>
 
@@ -143,6 +151,10 @@
                 <div class="toolbar-group">
                     <button type="button" class="toolbar-btn" id="btn-fit-view" title="Reset zoom and pan">Reset
                         View</button>
+                    <button type="button" class="toolbar-btn" id="btn-auto-layout"
+                        title="Arrange all tables cleanly with extra spacing">Auto Layout</button>
+                    <button type="button" class="toolbar-btn toggle-btn active" id="btn-toggle-unreferenced-deps"
+                        title="Show or hide upstream dependencies defined in DDL stored procedures not explicitly called by your queries">Toggle Unreferenced Dependencies</button>
                     <span class="toolbar-sep"></span>
                     <button type="button" class="toolbar-btn" id="btn-open-table-sources"
                         title="Table usage and column summary">Table Sources</button>
